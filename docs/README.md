@@ -4,7 +4,7 @@
 
 | 目录 | 放什么 | 当前状态 |
 |---|---|---|
-| [`completed/`](completed/) | **只有结果**：[产品状态](completed/PRODUCT-STATE.md)，含能力矩阵、实现归档、验收状态 | 最后核对 2026-12-01：PL-29 / STORY-ARCHERY-001 Archery LDAP 平台登录、有限 SELECT 及 SQL 分页已开发；CR-ARCHERY-001 修复原分页限制，真实部署/LDAP/证书/权限/分页仍为 ⏳。11月30日便携 exe 不含本次分页修复；本次未重建 exe，未提交/推送/发布 |
+| [`completed/`](completed/) | **只有结果**：[产品状态](completed/PRODUCT-STATE.md)，含能力矩阵、实现归档、验收状态 | 最后核对 2026-12-01：PL-29 / STORY-ARCHERY-001 Archery LDAP 平台登录、有限 SELECT 及 SQL 分页已开发；CR-ARCHERY-001 修复原分页限制，真实部署/LDAP/证书/权限/分页仍为 ⏳。已随 v1.0.5 推送并发布（Release Build 构建多平台产物）；本机便携目录仍为分页前 v1.0.4 二进制 |
 | [`active/`](active/) | 当前轮次：进行中的过程文档与证据日志 | 进行中条目见 [active 索引](active/README.md)；更新弹窗已归档 |
 | [`planned/`](planned/) | 尚未开工的计划，含范围、非目标、进入条件 | 当前无待开工计划，仅留候选备忘 |
 | [`design/`](design/) | 常驻设计输入：[设计规范 DESIGN.md](design/DESIGN.md)（唯一权威）、UI 原型与设计资产索引 | 被 `src/` 源码注释按路径引用，**不搬动** |
