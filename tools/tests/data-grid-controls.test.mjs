@@ -126,6 +126,7 @@ test('actual browser field rows highlight, separate and align controls with the 
   for (const host of ['data-grid-controls', 'qr-panel']) for (const sortable of [true, false]) {
     await page.setContent('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"></head><body><button id="trigger">显示字段</button><main id="host" style="display:flex;flex-direction:row;width:760px;height:480px"><div style="flex:1;min-width:0"></div></main></body></html>');
     await page.addStyleTag({ content: css }); await page.addScriptTag({ content: script, type: 'module' });
+    await page.waitForFunction(() => typeof globalThis.ColumnSidebar === 'function');
     await page.evaluate(({ host, sortable }) => {
       document.getElementById('host').className = host;
       const columns = [{ id: 'id', name: 'id' }, { id: 'trade_type', name: 'trade_type', comment: '交易类型' },

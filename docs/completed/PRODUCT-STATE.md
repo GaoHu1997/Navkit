@@ -6,7 +6,7 @@
 >
 > 最后核对：2026-12-01｜代码基线：main 工作树（`dc22eb2` + Archery 只读查询连接、SQL 分页修复及其回归；既有能力与历史验收结论见下方）。2026-12-01 09:29（Asia/Shanghai）已推送 `main`（`bd99c84`）与标签 `v1.0.5`，但 [Release Build 46553777123](https://github.com/GaoHu1997/Navkit/actions/runs/46553777123) 失败于 UI 回归，未构建发布产物；历史记录中“已发布 v1.0.5”的描述据此纠正。本机尚未用新的二进制替换便携目录，11 月 30 日的 v1.0.4 便携记录仅作历史证据。交付与现场验收状态见 §三/§六。历史发布、实库和性能结果不自动覆盖本次改动。2026-11-16 已把 `feature/query-server-pagination` 与 `perf/stream-preview-eval-20261115` 合并进 main，原独立工作树的结构性结论在下方保留为历史证据，不再代表"未合并"事实。
 
-> 本次增量核对：2026-12-01，main `a1639bd` 工作树上的 CR-ARCHERY-002 / STORY-ARCHERY-002/003，以及 BUG-ARCHERY-COMP-001 查询补全的源码、回归和文档变更；纳入 RELEASE-106-001 / PL-31 的 v1.0.6 发布范围，目前正在本地验证，尚未发布。五份版本文件同步为 1.0.6，先通过 main CI 再推送版本标签；进度见 [发布任务](<../active/PL-31-release-1.0.6.md>)。
+> 本次增量核对：2026-12-01，main `a1639bd` 之后的 CR-ARCHERY-002 / STORY-ARCHERY-002/003，以及 BUG-ARCHERY-COMP-001 查询补全变更已纳入本地提交 `f32dc9a`；五份版本文件统一为 1.0.6。RELEASE-106-001 / PL-31 本地验证：完整 UI 1588 passed / 0 failed / 2 skipped；Rust 库及集成共 1522 passed / 0 failed / 69 ignored；前端构建、Rust 离线检查和版本身份校验通过。两处测试替身/模块加载根因已修复，未降低门禁。GitHub token 缺少仓库 Contents 写权限，推送 main 返回 403；远端仍为 `a1639bd`，未创建/推送 v1.0.6 标签，未触发新 CI 或发布构建。解除权限阻塞后按 main → CI → 标签 → Release Build 继续，见 [发布任务](<../active/PL-31-release-1.0.6.md>)。此处技术验证不替代真实 Archery 现场验收。
 
 > 最新修复验收基线：2026-11-14 Windows 程序 `5670dd85…6b930a84`，公开大总量预览完成判定已修复并经真实 IPC 验证；旧 F44373CB 失败结论保留为历史，后续未验收改动不覆盖本结论。
 
