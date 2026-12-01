@@ -127,6 +127,9 @@ pub mod relational;
 
 #[async_trait]
 pub trait HttpAdapter: Send + Sync {
+    /// 仅查询结果文件导出；表级导出仍由独立守卫拒绝。
+    async fn archery_require_query_download(&self) -> Result<()> { bail!("查询结果下载权限接口不可用") }
+    async fn archery_validate_query_export(&self, _sql: &str) -> Result<()> { bail!("查询结果导出不可用") }
     async fn archery_completion_data(&self, _database: &str) -> Result<Option<Value>> { Ok(None) }
     async fn archery_table_metadata(&self, _database: &str, _table: &str) -> Result<Option<crate::archery::metadata::Snapshot>> { Ok(None) }
     /// 返回 None 时调用方沿用通用分页规划，不额外发起探测。
@@ -3000,6 +3003,12 @@ impl HttpDb {
     }
     pub(crate) async fn archery_completion_data(&self, database: &str) -> Result<Option<Value>> {
         self.adapter.archery_completion_data(database).await
+    }
+    pub(crate) async fn archery_require_query_download(&self) -> Result<()> {
+        self.adapter.archery_require_query_download().await
+    }
+    pub(crate) async fn archery_validate_query_export(&self, sql: &str) -> Result<()> {
+        self.adapter.archery_validate_query_export(sql).await
     }
     /// Adapter-side C2 evidence; the caller still owns activity/read-only/plan admission.
     pub(crate) async fn relational_capabilities(&self) -> Result<relational::JdbcCapabilities> {

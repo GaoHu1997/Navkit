@@ -159,7 +159,7 @@ export function openConnectionDialog(
   if (archery) {
     hintLine.textContent = "ⓘ Archery 只读查询限制";
     hintDetail.open = true;
-    hintText("实例名称须填写 Archery 实际名称。查询行数可填 1–10000 或 max；max 按平台授权上限执行原 SQL，已返回结果在本地分页。数字模式下，已识别的 MySQL、PostgreSQL、ClickHouse 支持查询服务器分页。SQL Server 支持整数 TOP、方括号名称及表结构只读查看，结果受平台权限、审计脱敏和响应大小限制。各次请求不是一致性快照；会话失效需重新连接。表数据浏览、写入、事务和文件导出不支持。真实平台仍待验收。");
+    hintText("实例名称须填写 Archery 实际名称。查询行数可填 1–10000 或 max；max 按平台授权上限查询，已识别的 SQL Server、MySQL、PostgreSQL、ClickHouse 每次只取当前页；单次响应仍受 8 MiB 限制，可在查询页减少每次查询行数。SQL Server 支持整数 TOP、OFFSET/FETCH、方括号名称及表结构只读查看，打开表通过只读查询页取数，结果受平台权限、审计脱敏和响应大小限制。各次请求不是一致性快照；会话失效需重新连接。查询页结果可按下载权限导出 CSV/JSON，分批重查首期仅支持带 ORDER BY 的 SQL Server 查询；可写表数据浏览、写入、事务、表级及整库导出不支持。真实平台仍待验收。");
   }
   if (meta?.protocol === "native") {
     hintText(`${meta.note} 附加参数支持 JSON 对象或 key=value;key=value；凭据请填常规页，不要放在未加密参数中。`);

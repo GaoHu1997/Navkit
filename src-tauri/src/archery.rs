@@ -125,14 +125,13 @@ fn safe_name(name: &sqlparser::ast::ObjectName) -> bool {
 fn validate_query(query: &sqlparser::ast::Query) -> Result<()> {
     use sqlparser::ast::*;
     if query.with.is_some()
-        || query.fetch.is_some()
         || !query.locks.is_empty()
         || query.for_clause.is_some()
         || query.settings.is_some()
         || query.format_clause.is_some()
         || !query.pipe_operators.is_empty()
     {
-        return Err(sql_denied("不支持 WITH、FETCH、锁或查询扩展子句"));
+        return Err(sql_denied("不支持 WITH、锁或查询扩展子句"));
     }
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err(sql_denied("不支持子查询、集合运算或非 SELECT 查询体"));
@@ -149,7 +148,9 @@ fn validate_query(query: &sqlparser::ast::Query) -> Result<()> {
             if order.with_fill.is_some() {
                 return Err(sql_denied("不支持 ORDER BY WITH FILL"));
             }
-            validate_expr(&order.expr, 0)?;
+            if !pagination::null_order(&order.expr) {
+                validate_expr(&order.expr, 0)?;
+            }
         }
     }
     if !select.optimizer_hints.is_empty()
@@ -178,8 +179,8 @@ fn validate_query(query: &sqlparser::ast::Query) -> Result<()> {
                 "TOP 仅支持非负整数字面值，不支持 PERCENT/WITH TIES",
             ));
         }
-        if query.limit_clause.is_some() {
-            return Err(sql_denied("TOP 不能与 LIMIT/OFFSET 混用"));
+        if query.limit_clause.is_some() || query.fetch.is_some() {
+            return Err(sql_denied("TOP 不能与 LIMIT/OFFSET/FETCH 混用"));
         }
     }
     for item in &select.projection {
@@ -285,6 +286,7 @@ fn validate_expr(expr: &sqlparser::ast::Expr, depth: usize) -> Result<()> {
     }
     let next = |expr: &Expr| validate_expr(expr, depth + 1);
     match expr {
+        Expr::Subquery(_) if pagination::pagination_constant(expr) => Ok(()),
         Expr::Identifier(ident) if safe_ident(ident) => Ok(()),
         Expr::CompoundIdentifier(parts) if !parts.is_empty() && parts.iter().all(safe_ident) => {
             Ok(())
@@ -681,7 +683,7 @@ impl Archery {
             if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
                 return Err(failure(
                     "ARCHERY_RESPONSE_LIMIT",
-                    "Archery 响应超过 8 MiB 上限；请缩小查询，SQL 不会重放",
+                    "Archery 单次响应超过 8 MiB 上限；请减少每页条数或选择更少字段（单个大字段也可能超限），SQL 不会自动重放",
                 ));
             }
             bytes.extend_from_slice(&chunk);
@@ -917,6 +919,48 @@ impl Archery {
 
 #[async_trait]
 impl HttpAdapter for Archery {
+    async fn archery_validate_query_export(&self, sql: &str) -> Result<()> {
+        validate_sql(sql)?;
+        if self.instance_type().await? != "mssql" {
+            return Err(failure(
+                "ARCHERY_EXPORT_DIALECT",
+                "查询结果分批导出首期仅支持已识别的 SQL Server",
+            ));
+        }
+        let query = pagination::parse(sql)?;
+        if query.order_by.is_none() && pagination::top_bound(&query)? != Some(0) {
+            return Err(failure(
+                "ARCHERY_EXPORT_ORDER",
+                "分批导出需要原查询带 ORDER BY，建议包含唯一排序字段；没有发送数据查询",
+            ));
+        }
+        Ok(())
+    }
+    async fn archery_require_query_download(&self) -> Result<()> {
+        let mut session = self.session.lock().await;
+        if !session.authenticated {
+            return Err(failure(
+                "ARCHERY_SESSION_EXPIRED",
+                "Archery 会话失效，请重新连接；没有导出",
+            ));
+        }
+        let cookies = session
+            .cookies
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let response = self
+            .http
+            .get(self.endpoint("sqlquery/"))
+            .header(header::COOKIE, cookies)
+            .header(header::ACCEPT, "text/html")
+            .send()
+            .await
+            .map_err(|_| failure("ARCHERY_NETWORK", "读取 Archery 下载权限失败；没有自动重试"))?;
+        let (_, text) = self.receive(response, &mut session).await?;
+        query_download_permission(&text)
+    }
     async fn plan_query_page(
         &self,
         sql: &str,
@@ -932,23 +976,8 @@ impl HttpAdapter for Archery {
             ));
         }
         let kind = self.instance_type().await?;
-        if self.limit.is_none() || pagination::top_bound(&*pagination::parse(sql)?)?.is_some() {
-            return Ok(Some(crate::http_db::HttpQueryPagePlan {
-                mode: "single".into(),
-                sql: None,
-                reason: Some("按平台授权获取一次结果，在已返回结果内分页".into()),
-                limit: None,
-                empty: false,
-            }));
-        }
         if kind == "mssql" {
-            return Ok(Some(crate::http_db::HttpQueryPagePlan {
-                mode: "single".into(),
-                sql: None,
-                reason: Some("SQL Server 按原 SQL 获取平台授权结果并本地分页".into()),
-                limit: None,
-                empty: false,
-            }));
+            return pagination::plan_mssql(sql, limit, offset, self.limit).map(Some);
         }
         if !matches!(
             kind.as_str(),
@@ -962,7 +991,7 @@ impl HttpAdapter for Archery {
             sql,
             limit,
             offset,
-            self.limit.unwrap(),
+            self.limit.unwrap_or(limit),
         )?))
     }
 
@@ -1043,7 +1072,7 @@ impl HttpAdapter for Archery {
         _: Option<&str>,
         _: u64,
     ) -> Result<HttpExportPage> {
-        Err(failure("ARCHERY_EXPORT_UNSUPPORTED", "Archery 不支持文件导出；查询分页仅返回服务端授权的有限结果，是否脱敏由 Archery 配置决定"))
+        Err(failure("ARCHERY_EXPORT_UNSUPPORTED", "Archery 不支持表级导出；请在查询页按平台下载权限导出 CSV/JSON，结果受平台查询权限与脱敏规则约束"))
     }
 
     async fn run(&self, container: &str, _: &str, sql: &str) -> Result<HttpRows> {
@@ -1074,8 +1103,27 @@ impl HttpAdapter for Archery {
             cached_kind.unwrap_or_default()
         };
         if kind == "mssql" {
-            if query.limit_clause.is_some() {
-                return Err(sql_denied("SQL Server 请使用 TOP，不能使用 LIMIT/OFFSET"));
+            if matches!(
+                &query.limit_clause,
+                Some(sqlparser::ast::LimitClause::OffsetCommaLimit { .. })
+                    | Some(sqlparser::ast::LimitClause::LimitOffset { limit: Some(_), .. })
+            ) {
+                return Err(sql_denied(
+                    "SQL Server 请使用 TOP 或 OFFSET/FETCH，不能使用 LIMIT",
+                ));
+            }
+            let paged = query.fetch.is_some();
+            if paged {
+                let page =
+                    pagination::plan_mssql(sql, effective_limit.unwrap_or(200), 0, self.limit)?;
+                return self
+                    .query_rows(
+                        database,
+                        page.sql.as_deref().expect("有效FETCH页"),
+                        &limit,
+                        effective_limit,
+                    )
+                    .await;
             }
             if let sqlparser::ast::SetExpr::Select(select) = query.body.as_mut() {
                 if select.top.is_none() {
@@ -1170,6 +1218,52 @@ impl Archery {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(HttpRows { columns, rows })
+    }
+}
+
+/// 官方v1.11.3查询页由服务端权限生成showExport；只识别固定形状，不执行HTML/JavaScript。
+fn query_download_permission(page: &str) -> Result<()> {
+    if !page.contains("id=\"form-sqlquery\"") || !page.contains("id=\"sql_content_editor\"") {
+        return Err(failure(
+            "ARCHERY_DOWNLOAD_UNKNOWN",
+            "无法确认 Archery 查询页及下载权限；未导出，请核对平台版本或重新登录",
+        ));
+    }
+    let mut allowed = None;
+    for line in page
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("var showExport"))
+    {
+        let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+        let value = match compact.trim_end_matches(';') {
+            "varshowExport=1===1" => true,
+            "varshowExport=0===1" => false,
+            _ => {
+                return Err(failure(
+                    "ARCHERY_DOWNLOAD_UNKNOWN",
+                    "Archery 下载权限格式无法确认；没有导出",
+                ))
+            }
+        };
+        if allowed.is_some_and(|previous| previous != value) {
+            return Err(failure(
+                "ARCHERY_DOWNLOAD_UNKNOWN",
+                "Archery 下载权限回执不一致；没有导出",
+            ));
+        }
+        allowed = Some(value);
+    }
+    match allowed {
+        Some(true) => Ok(()),
+        Some(false) => Err(failure(
+            "ARCHERY_DOWNLOAD_DENIED",
+            "当前 Archery 账号没有查询结果下载权限（sql.query_download）；没有导出",
+        )),
+        None => Err(failure(
+            "ARCHERY_DOWNLOAD_UNKNOWN",
+            "平台没有返回可验证的查询结果下载权限；没有导出",
+        )),
     }
 }
 

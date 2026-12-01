@@ -288,9 +288,10 @@ test('invalid Archery fields block both test/save and expose status-linked focus
   assert.equal(await page.evaluate(() => calls.length), 0);
   await page.getByRole('tab', { name: '高级', exact: true }).click();
   const help = await page.getByRole('tabpanel').filter({ visible: true }).innerText();
-  assert.match(help, /max.*平台授权上限.*本地分页/);
+  assert.match(help, /max.*平台授权上限.*每次只取当前页/);
   assert.match(help, /SQL Server.*TOP.*表结构只读查看/);
-  assert.match(help, /表数据浏览、写入、事务和文件导出不支持/);
+  assert.match(help, /可写表数据浏览、写入、事务、表级及整库导出不支持/);
+  assert.match(help, /查询页结果可按下载权限导出 CSV\/JSON/);
 }));
 
 test('Archery max tests, saves and refills as a canonical string with keyboard accessible input', () => withPage(async page => {

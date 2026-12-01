@@ -18,6 +18,8 @@ use futures::TryStreamExt;
 #[path = "transfer_output.rs"] mod transfer_output;
 #[path = "transfer_sql_batch.rs"] mod transfer_sql_batch;
 #[path = "transfer_export_cursor.rs"] mod transfer_export_cursor;
+#[path = "transfer_archery_query.rs"] mod transfer_archery_query;
+pub(crate) use transfer_archery_query::export as export_archery_query;
 #[path = "transfer_json_row.rs"] mod transfer_json_row;
 #[path = "transfer_sql_reader.rs"] mod transfer_sql_reader;
 #[path = "transfer_restore_stream.rs"] mod transfer_restore_stream;

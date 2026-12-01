@@ -29,6 +29,7 @@ import { objectTools, objectGrid, objectLabel, objectProtocol, objectCapability,
 import { formatSql } from "./sqlFormat";
 import { openObjectAction } from "../dialogs/ObjectActionDialog";
 import { openArcheryMetadataDialog } from "../dialogs/ArcheryMetadataDialog";
+import { archeryTableQuery } from "./archery-connection";
 import { openObjectMutationDialog } from "../dialogs/ObjectMutationDialog";
 import { openHistoryLogDialog } from "../dialogs/HistoryLogDialog";
 import { openServerMonitorDialog } from "../dialogs/ServerMonitorDialog";
@@ -2590,7 +2591,26 @@ export class App {
     const cfg = this.connections.find((c) => c.id === connId);
     if (!cfg) return;
     if (cfg.kind === "archery") {
-      this.toast("info", "Archery 本期仅支持查询窗口；请选择数据库后新建查询，不支持分页表浏览");
+      if (type !== "table") { this.toast("info", "Archery 数据打开首期支持 SQL Server 表"); return; }
+      const existing = this.tabs.find(tab => tab.kind === "query" && tab.objectType === "table" && tab.object === table && tab.connectionId === connId && tab.schema === schema);
+      if (existing) { this.activeTabId = existing.id; this.renderTabs(); return; }
+      this.archeryTableOpening ??= new Set<string>();
+      const key = JSON.stringify([connId, schema, table]);
+      if (this.archeryTableOpening.has(key)) return;
+      this.archeryTableOpening.add(key);
+      try {
+        await this.ensureConnection(connId);
+        const metadata = await api.getArcheryTableMetadata(connId, schema, table);
+        if (this.connections.find(connection => connection.id === connId) !== cfg) return;
+        if (metadata.database !== schema) throw new Error("返回的数据库与打开目标不一致");
+        const sql = archeryTableQuery(metadata);
+        const tab = await this.openQueryTab(connId, sql, schema, false);
+        tab.title = table; tab.object = table; tab.objectType = "table";
+        this.renderTabs();
+        const view = this.views.get(tab.id);
+        if (view instanceof QueryTabView) await view.execute(sql, false);
+      } catch (error) { this.toast("error", `打开 Archery 表查询失败：${String(error)}`); }
+      finally { this.archeryTableOpening.delete(key); }
       return;
     }
     // SQLite 平铺树节点（无 /db/ 段）schema 为空：归一为 main，使手动事务绑定、
@@ -2636,6 +2656,8 @@ export class App {
     this.renderTabs();
     await this.pushRecent(connId, cfg.name, table, "table");
   }
+
+  private archeryTableOpening = new Set<string>();
 
   /** 打开一个存储过程 / 函数 / 触发器标签页（读取定义填入编辑器）。 */
   async openRoutineTab(
@@ -5422,8 +5444,8 @@ export class App {
       this.toast("error", "请先打开一个连接");
       return;
     }
-    if (cfg.kind === "archery") { this.toast("info", "Archery 连接本期不支持文件导出；请在 Archery 平台按其导出权限处理"); return; }
     const view = tab ? this.views.get(tab.id) : undefined;
+    if (cfg.kind === "archery" && (fromTree || !(view instanceof QueryTabView) || tab?.kind !== "query")) { this.toast("info", "Archery 仅支持查询页面的结果导出，不支持表级或整库导出"); return; }
     // 查询页：导出当前结果集
     if (!fromTree && view instanceof QueryTabView && tab?.kind === "query") {
       const set = view.currentSet();
@@ -5433,9 +5455,13 @@ export class App {
       }
       if (view.resultBusy()) { this.toast("info", "查询执行、缓存读取或导出进行中，请等待完成"); return; }
       const snapshot = view.captureResultExport();
-      openResultExportDialog(cfg, opts => view.exportResultSnapshot(opts, snapshot), snapshot.scope
+      openResultExportDialog(cfg, opts => view.exportResultSnapshot(opts, snapshot), snapshot.sql
+        ? cfg.kind === "archery"
+          ? "按本结果执行时的原 SQL 重新查询，分批写入文件；文件可大于8MiB，结果可能与当前页不同。原 SQL 须含 ORDER BY，建议包含唯一排序字段；保留原筛选和行数范围，各批不构成一致性快照，平台下载权限和脱敏仍适用。"
+          : "按本结果执行时的原 SQL 重新查询后导出，结果可能与当前页不同；保留原SQL范围。"
+        : snapshot.scope
         ? `结果 ${snapshot.index + 1}：导出本次执行全部 ${set.total} 行（来自完整缓存，不重新执行 SQL），不受当前页限制。`
-        : `结果 ${snapshot.index + 1} 没有完整缓存，只能导出已加载的 ${set.rows.length} 行（共 ${set.total} 行）；不会重新执行 SQL。`);
+        : `结果 ${snapshot.index + 1} 没有完整缓存，只能导出已加载的 ${set.rows.length} 行（共 ${set.total} 行）；不会重新执行 SQL。`, { requery: !!snapshot.sql, pageSize: snapshot.pageSize });
       return;
     }
     const schema = ref?.schema ?? this.currentDbName();
@@ -9208,6 +9234,9 @@ class QueryTabView extends TabView {
   private pageButtons: HTMLButtonElement[] = [];
   /** 每页条数候选：固定集合，默认 200（第二项）。 */
   static readonly PAGE_SIZE_CHOICES: readonly number[] = [100, 200, 500, 1000, 2000];
+  static readonly ARCHERY_PAGE_SIZE_CHOICES: readonly number[] = [1, 10, 50, 100, 200, 500, 1000, 2000];
+  private requestedPageSize = 200;
+  private archeryPageSizeSelect: HTMLSelectElement;
   private readonly resultPages = new QueryResultPages();
   private controlledResult: QueryResultPanel | null = null;
   private controlledResultContext: QueryResultIpcContext | null = null;
@@ -9305,6 +9334,10 @@ class QueryTabView extends TabView {
     // EXPLAIN 不属于手动事务允许的查询/DML 语句，事务期间禁用解释。
     const explainReason = base || otherOwner || (status ? "手动事务期间不能解释 SQL，请先提交或回滚事务" : "");
     const busy = this.resultBusy();
+    if (this.archeryPageSizeSelect) {
+      this.archeryPageSizeSelect.parentElement!.style.display = this.app.connectionById(this.tab.connectionId)?.kind === "archery" ? "inline-flex" : "none";
+      this.archeryPageSizeSelect.disabled = busy || !!runReason;
+    }
     this.runBtn.disabled = busy || !!runReason;
     this.explainBtn.disabled = busy || !!explainReason;
     this.runBtn.title = runReason || "运行全文（Ctrl+Enter）；运行选区用 Ctrl+Shift+Enter";
@@ -9413,6 +9446,26 @@ class QueryTabView extends TabView {
     this.executionTimerEl.setAttribute("aria-hidden", "true");
     // 执行状态保留用于消息和错误文案；可见计时只显示在中央查询遮罩。
     this.executionStatusEl.append(statusDot, this.executionLabelEl, this.executionTimerEl);
+    const archeryPageSizeLabel = document.createElement("label");
+    archeryPageSizeLabel.className = "query-page-size-label"; archeryPageSizeLabel.textContent = "每次取";
+    this.archeryPageSizeSelect = document.createElement("select");
+    this.archeryPageSizeSelect.className = "query-page-size";
+    this.archeryPageSizeSelect.setAttribute("aria-label", "Archery 每次查询行数");
+    this.archeryPageSizeSelect.title = "限制每次网络请求的行数；修改后点击运行，不自动重查";
+    for (const size of QueryTabView.ARCHERY_PAGE_SIZE_CHOICES) {
+      const option = document.createElement("option"); option.value = String(size); option.textContent = String(size); this.archeryPageSizeSelect.appendChild(option);
+    }
+    this.archeryPageSizeSelect.value = String(this.requestedPageSize);
+    this.archeryPageSizeSelect.addEventListener("change", () => {
+      const size = Number(this.archeryPageSizeSelect.value);
+      if (!QueryTabView.ARCHERY_PAGE_SIZE_CHOICES.includes(size) || this.resultBusy() || this.executionNeedsReview || this.disposed) {
+        this.archeryPageSizeSelect.value = String(this.requestedPageSize); return;
+      }
+      this.requestedPageSize = size;
+    });
+    archeryPageSizeLabel.appendChild(this.archeryPageSizeSelect);
+    archeryPageSizeLabel.style.display = app.connectionById(tab.connectionId)?.kind === "archery" ? "inline-flex" : "none";
+    this.runbar.appendChild(archeryPageSizeLabel);
     this.execution = new ExecutionController({ ...api,
       cancelExecution: context => api.cancelExecution(context),
       executionStatus: context => api.executionStatus(context),
@@ -9553,6 +9606,14 @@ class QueryTabView extends TabView {
     }
     this.pageSizeSelect.addEventListener("change", () => {
       const size = Number(this.pageSizeSelect.value);
+      if (this.app.connectionById(this.tab.connectionId)?.kind === "archery") {
+        if (!QueryTabView.ARCHERY_PAGE_SIZE_CHOICES.includes(size) || this.resultBusy() || this.disposed) { this.renderResultPager(); return; }
+        this.requestedPageSize = size;
+        // 大小改变是用户明确发起的新查询；失败后也可选更小页，原SQL在编辑器保留。
+        if (this.serverPage && !this.executionNeedsReview) void this.execute(this.serverPage.sql, false);
+        else this.renderResultPager();
+        return;
+      }
       if (!QueryTabView.PAGE_SIZE_CHOICES.includes(size) || this.pageSizeSelect.disabled || this.resultBusy() || this.disposed) { this.renderResultPager(); return; }
       if (size !== this.resultPages.pageLimit(this.activeResultTab)) void this.loadResultPage("first", size);
     });
@@ -9952,23 +10013,26 @@ class QueryTabView extends TabView {
 
   captureResultExport() {
     return { result: this.tab.results, scope: this.resultPages.scope, index: this.activeResultTab,
-      connectionId: this.tab.connectionId, namespace: this.tab.schema };
+      connectionId: this.tab.connectionId, namespace: this.tab.schema,
+      sql: this.serverPage?.sql ?? null, pageSize: this.serverPage?.limit ?? this.requestedPageSize };
   }
 
   async exportResultSnapshot(opts: import("./types").ExportOptions, snapshot: ReturnType<QueryTabView["captureResultExport"]>): Promise<number> {
     if (this.disposed || snapshot.result !== this.tab.results || snapshot.connectionId !== this.tab.connectionId || snapshot.namespace !== this.tab.schema)
       throw new Error("查询结果已经替换或页面已关闭，请重新打开导出；不会重新执行 SQL。");
     if (this.resultBusy()) throw new Error("查询执行、缓存读取或导出进行中，请等待完成");
-    if (this.app.connectionById(snapshot.connectionId)?.kind === "archery")
-      throw new Error("Archery 连接本期不支持文件导出；请在 Archery 平台按其导出权限处理");
+    const archery = this.app.connectionById(snapshot.connectionId)?.kind === "archery";
+    if (archery && !snapshot.sql && !snapshot.scope)
+      throw new Error("该Archery结果没有完整缓存或原查询范围，不能将当前页冒充全部结果导出；请重新运行查询");
     const set = snapshot.result?.sets[snapshot.index];
     if (!set?.columns.length) throw new Error("当前没有可导出的结果集");
     this.exporting = true; this.syncManualTransactionControls(); this.renderResultPager(); this.app.notifyToolbar?.();
     try {
       const options = { ...opts, connection_id: snapshot.connectionId, schema: snapshot.namespace };
-      if (this.serverPage) {
+      if (snapshot.sql) {
         // 服务器分页结果不是全量；导出全量必须重新执行原始 SQL（会重新查询，结果可能与页面不同）。
-        return await api.exportQueryRequery(options, this.serverPage.sql, this.tab.id, snapshot.namespace);
+        return await api.exportQueryRequery(options, snapshot.sql, this.tab.id, snapshot.namespace,
+          archery ? opts.query_page_size ?? snapshot.pageSize : undefined, archery ? opts.query_task_id : undefined);
       }
       return snapshot.scope
         ? await api.exportQuerySpooled(options, snapshot.scope, snapshot.index)
@@ -10266,11 +10330,23 @@ class QueryTabView extends TabView {
     const page = this.resultPages.page(this.activeResultTab), scope = this.resultPages.scope;
     const visible = !!this.currentSet()?.columns.length;
     const info = this.statusInfo();
-    this.resultPager.style.display = visible || !!info.elapsed ? "flex" : "none";
+    const archeryConnection = this.app.connectionById(this.tab.connectionId)?.kind === "archery";
+    this.archeryPageSizeSelect.parentElement!.style.display = archeryConnection ? "inline-flex" : "none";
+    this.archeryPageSizeSelect.disabled = this.resultBusy() || this.executionNeedsReview;
+    this.archeryPageSizeSelect.value = String(this.requestedPageSize);
+    const choices = archeryConnection ? [...QueryTabView.ARCHERY_PAGE_SIZE_CHOICES] : [...QueryTabView.PAGE_SIZE_CHOICES];
+    if (archeryConnection && this.serverPage && !choices.includes(this.serverPage.limit)) choices.push(this.serverPage.limit);
+    if (this.pageSizeSelect.children.length !== choices.length) {
+      this.pageSizeSelect.innerHTML = "";
+      for (const size of choices) { const option = document.createElement("option"); option.value = String(size); option.textContent = String(size); this.pageSizeSelect.appendChild(option); }
+    }
+    this.pageSizeSelect.title = archeryConnection ? "每次向平台请求的页行数；切换后从首页重新执行，单个大字段仍可能超过响应上限" : "切换每页条数并回到首页（读取本次查询缓存，不重新执行 SQL）";
+    this.resultPager.style.display = visible || !!info.elapsed || archeryConnection ? "flex" : "none";
     this.pageControls.style.display = visible ? "flex" : "none";
-    this.pageSizeSelect.parentElement!.style.display = visible ? "inline-flex" : "none";
+    this.pageSizeSelect.parentElement!.style.display = visible || archeryConnection ? "inline-flex" : "none";
     this.pagerDividerEl.style.display = visible ? "" : "none";
     this.resultPager.setAttribute("aria-busy", String(!!page?.loading));
+    this.resultPager.setAttribute("aria-label", this.serverPage ? "当前查询服务器分页" : "当前结果缓存分页");
     if (this.serverPage) {
       const size = this.serverPage.limit;
       const off = page?.offset ?? 0;
@@ -10287,7 +10363,7 @@ class QueryTabView extends TabView {
       this.pageNumberInput.value = String(pageNo);
       this.pageNumberInput.disabled = !totalKnown;
       this.pageSizeSelect.value = String(size);
-      this.pageSizeSelect.disabled = true;
+      this.pageSizeSelect.disabled = !archery || busy || this.executionNeedsReview;
       this.pageNumberInput.removeAttribute("aria-invalid"); this.pageErrorEl.hidden = true;
       // 位置 3（页码右侧）必须有总页数；统计中/失败先显示统计状态，回执一到即补齐。
       this.pageCountEl.textContent = totalKnown ? `/ ${pageCount} 页`
@@ -10323,6 +10399,10 @@ class QueryTabView extends TabView {
         ? page!.rows.length === 0 || page!.offset + page!.rows.length >= page!.total : page!.total === 0 || page!.offset + page!.rows.length >= page!.total);
       button.title = this.controlledResult?.dirty ? "结果含未提交输入或行草稿；请先撤销或释放编辑结果" : !scope ? "此历史结果无完整缓存；不能通过重新执行 SQL 获取后续行" : this.resultBusy() ? "当前操作进行中，请等待完成" : "读取本次执行缓存，不重新执行 SQL";
     });
+    if (archeryConnection) {
+      this.pageSizeSelect.value = String(this.requestedPageSize);
+      this.pageSizeSelect.disabled = this.resultBusy() || this.executionNeedsReview;
+    }
   }
 
   /**
@@ -10552,7 +10632,7 @@ class QueryTabView extends TabView {
     try {
       this.executionCapabilities = await api.executionCapabilities(connId);
       if (!current()) return;
-      let serverPageSize = this.resultPages.limit;
+      let serverPageSize = this.app.connectionById(connId)?.kind === "archery" ? this.requestedPageSize : this.resultPages.limit;
       let execSql = sql, serverPaged = false, fallbackReason = "";
       if (transaction?.active) {
         fallbackReason = "活跃手动事务不使用服务器分页，本次按原 SQL 执行";
@@ -10565,6 +10645,7 @@ class QueryTabView extends TabView {
             if (!Number.isSafeInteger(plan.limit) || plan.limit < 1 || plan.limit > serverPageSize) throw new Error("分页大小回执无效，没有发送 SQL");
             serverPageSize = plan.limit;
           }
+          if (plan.reason) this.app.toast("info", plan.reason);
         }
         else if (plan.mode === "single") { /* 平台授权结果执行一次，界面使用本地分页。 */ }
         else if (plan.mode === "unsupported") fallbackReason = `不支持服务器分页，按原 SQL 执行：${plan.reason ?? "未提供原因"}`;

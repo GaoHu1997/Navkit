@@ -834,6 +834,7 @@ export function openResultExportDialog(
   connection: ConnectionConfig,
   onRun: (opts: ExportOptions) => Promise<number>,
   noteText?: string,
+  queryContext?: { requery: boolean; pageSize?: number },
 ): Dialog {
   let running = false;
   let wizard!: Wizard;
@@ -841,7 +842,7 @@ export function openResultExportDialog(
     [
       { value: "csv", label: "CSV" },
       { value: "json", label: "JSON" },
-      { value: "sql", label: "SQL INSERT" },
+      ...(connection.kind === "archery" ? [] : [{ value: "sql", label: "SQL INSERT" }]),
     ],
     "csv",
   );
@@ -872,6 +873,13 @@ export function openResultExportDialog(
   note.style.marginBottom = "8px";
   note.textContent = `将当前查询结果集导出为所选格式的文件。${noteText ? ` ${noteText}` : ""}`;
   p1.append(note, field("格式:", formatSelect), field("编码:", encodingSelect));
+  const archeryQuery = connection.kind === "archery" && queryContext?.requery === true;
+  const defaultBatch = Math.max(1, Math.min(2000, queryContext?.pageSize ?? 200));
+  const batchChoices = [...new Set([1, 10, 50, 100, 200, 500, 1000, 2000, defaultBatch])].sort((a, b) => a - b);
+  const batchSize = select(batchChoices.map(size => ({ value: String(size), label: String(size) })), String(defaultBatch));
+  batchSize.setAttribute("aria-label", "导出每批行数");
+  const rowLimit = textInput(""); rowLimit.setAttribute("aria-label", "导出最多行数"); rowLimit.placeholder = "留空按原SQL及平台授权范围";
+  if (archeryQuery) p1.append(field("每批行数:", batchSize), field("最多行数:", rowLimit));
 
   // 第 2 步：保存位置
   const p2 = document.createElement("div");
@@ -899,6 +907,12 @@ export function openResultExportDialog(
   fileWrap.appendChild(fileInput);
   fileWrap.appendChild(browseBtn);
   p2.append(delimField, checkGroup(headerLabel), field("文件名:", fileWrap), status);
+  const progress = new TransferProgress("查询结果导出进度");
+  const cancel = document.createElement("button"); cancel.type = "button"; cancel.className = "btn"; cancel.textContent = "取消导出"; cancel.hidden = true;
+  let taskId = "", polling: ReturnType<typeof setInterval> | null = null, disposed = false, cancelRequested = false;
+  const requestCancel = () => { cancelRequested = true; if (taskId) { cancel.disabled = true; if (!disposed) status.textContent = "正在取消；等待当前请求结束，不再读取下一批…"; void transferTasks.cancel(taskId).catch(() => {}); } };
+  cancel.addEventListener("click", requestCancel);
+  if (archeryQuery) p2.append(progress.el, cancel);
 
   // CSV-only options are hidden; path binding preserves the chosen basename.
   formatSelect.addEventListener("change", () => {
@@ -919,10 +933,28 @@ export function openResultExportDialog(
     }
     const fileError = fileProblem();
     if (fileError) { dlg.showError(fileError); return; }
+    const limitText = rowLimit.value.trim();
+    if (archeryQuery && limitText && (!/^\d+$/.test(limitText) || !Number.isSafeInteger(Number(limitText)) || Number(limitText) < 1)) { dlg.showError("最多行数应为正整数，或留空"); rowLimit.focus(); return; }
     running = true;
     wizard.setBusy(true);
     p2.setAttribute("aria-busy", "true");
-    status.textContent = "正在导出所选执行快照…（不会重新执行 SQL）";
+    status.textContent = queryContext?.requery ? "正在按原查询分批导出…（会重新执行 SQL，各批不是一致性快照）" : "正在导出所选执行快照…（不会重新执行 SQL）";
+    if (archeryQuery) {
+      taskId = `query_export_${crypto.randomUUID().replaceAll("-", "")}`;
+      cancelRequested = false;
+      cancel.hidden = false; cancel.disabled = false; batchSize.disabled = true; rowLimit.disabled = true;
+      progress.begin("总量未知，按页读取并写文件；不自动重放SQL");
+      const activeTask = taskId;
+      polling = setInterval(() => {
+        if (!running || activeTask !== taskId) return;
+        // 任务尚在连接准备阶段时取消可能先到；只重复取消意图，不重发查询或导出。
+        if (cancelRequested) { void transferTasks.cancel(activeTask).catch(() => {}); return; }
+        void transferTasks.progress(activeTask).then(value => {
+          if (disposed || !running || activeTask !== taskId || cancelRequested) return;
+          progress.update(value.processed, value.total || null); status.textContent = value.message;
+        }).catch(() => {});
+      }, 500);
+    }
     try {
       const n = await onRun({
         connection_id: connection.id,
@@ -934,13 +966,13 @@ export function openResultExportDialog(
         delimiter: delimInput.value || ",",
         encoding: encodingSelect.value,
         where_clause: null,
-        limit: null,
+        limit: archeryQuery && limitText ? Number(limitText) : null,
+        ...(archeryQuery ? { query_page_size: Number(batchSize.value), query_task_id: taskId } : {}),
       });
-      status.textContent = `导出完成，共 ${n} 行。`;
+      if (!disposed) { status.textContent = `导出完成，共 ${n} 行。`; if (archeryQuery) progress.finish(status.textContent); }
     } catch (e) {
-      status.textContent = `导出失败：${String(e)}`;
-      dlg.showError(String(e));
-    } finally { running = false; wizard.setBusy(false); p2.setAttribute("aria-busy", "false"); }
+      if (!disposed) { status.textContent = `导出失败：${String(e)}`; if (archeryQuery) progress.fail(status.textContent); dlg.showError(String(e)); }
+    } finally { if (polling) { clearInterval(polling); polling = null; } running = false; if (!disposed) { wizard.setBusy(false); p2.setAttribute("aria-busy", "false"); cancel.hidden = true; batchSize.disabled = false; rowLimit.disabled = false; } }
   };
 
   const dlg = new Dialog({ title: "导出结果", width: 640, height: 540, render: () => {}, buttons: [{ label: "关闭" }] });
@@ -954,6 +986,7 @@ export function openResultExportDialog(
   });
   mountTransferWizard(dlg, wizard);
   accessibleDialog(dlg, "导出结果");
+  dlg.onClose(() => { disposed = true; if (running && taskId) requestCancel(); else if (polling) clearInterval(polling); });
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
   status.setAttribute("aria-atomic", "true");

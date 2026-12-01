@@ -224,11 +224,11 @@ pub fn capabilities(db: Option<&Db>, kind: &DbKind, read_only: bool, native_cand
     let cap = |level: &str, reason: &str| Capability { level: level.into(), reason: reason.into() };
     if kind.id() == "archery" {
         return Capabilities { version: 1, protocol: "archery-session".into(), read_only: true,
-            arbitrary_sql: cap("limited", "仅单条受限 SELECT，支持常见筛选、连接、聚合、排序、字面 LIMIT/OFFSET 及整数 TOP；max 和 SQL Server 使用平台授权结果本地分页，其余已识别实例支持服务器分页；不支持 WITH、未知函数或批量语句"),
+            arbitrary_sql: cap("limited", "仅单条受限 SELECT，支持常见筛选、连接、聚合、排序、字面 LIMIT/OFFSET 及整数 TOP；SQL Server 2012+使用OFFSET/FETCH，max及数字模式每次只取当前页；其它已识别实例使用LIMIT/OFFSET；不支持 WITH、未知函数或批量语句"),
             cancel: cap("unsupported", "未提供服务器取消接口；超时不自动重放 SQL"),
             deadline: cap("limited", "HTTP 有界等待，无法证明服务端已停止；请核对 Archery 查询记录"),
             manual_transaction: cap("unsupported", "Archery 仅查询，不支持跨请求事务"),
-            safe_browse: cap("unsupported", "仅支持授权目录与查询，不支持分页表浏览或全量导出") };
+            safe_browse: cap("unsupported", "SQL Server表通过查询窗口按页读取并导出结果；通用可写表浏览、表级及整库导出不支持") };
     }
     if tunnel {
         return Capabilities { version: 1, protocol: "navkit-sql-tunnel/1".into(), read_only,

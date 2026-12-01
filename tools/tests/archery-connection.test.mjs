@@ -3,8 +3,18 @@ import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 
 const output = await build({ entryPoints: ['src/core/archery-connection.ts'], bundle: true, platform: 'node', format: 'esm', write: false, logLevel: 'silent' });
-const { decodeArcheryParams, encodeArcheryParams, validateArcheryUrl, validateArcheryConnection } = await import(`data:text/javascript;base64,${Buffer.from(output.outputFiles[0].text).toString('base64')}`);
+const { archeryTableQuery, decodeArcheryParams, encodeArcheryParams, validateArcheryUrl, validateArcheryConnection } = await import(`data:text/javascript;base64,${Buffer.from(output.outputFiles[0].text).toString('base64')}`);
 const valid = { host: 'https://archery.example.com/deployed/', user: 'ldap-user', instanceName: 'actual-instance', queryLimit: '1000' };
+
+test('SQL Server 表查询使用真实字段投影、主键排序和名称转义', () => {
+  const metadata = { schema: 'Odd.Schema', table: 'Ta]ble', columns: [{ name: 'ID', primary_key: true }, { name: 'display.name', primary_key: false }] };
+  assert.equal(archeryTableQuery(metadata), 'SELECT [ID], [display.name] FROM [Odd.Schema].[Ta]]ble] ORDER BY [ID];');
+  assert.equal(archeryTableQuery({ ...metadata, columns: [{ name: 'ID', primary_key: false }] }), 'SELECT [ID] FROM [Odd.Schema].[Ta]]ble];');
+  assert.throws(() => archeryTableQuery({ ...metadata, columns: [] }), /没有可见字段/);
+  assert.throws(() => archeryTableQuery({ ...metadata, table: 'unsafe\nname' }), /名称无效/);
+  const injected = archeryTableQuery({ ...metadata, table: 't]; DELETE FROM t;--' });
+  assert.ok(injected.includes('[t]]; DELETE FROM t;--]'));
+});
 
 test('new Archery params default to 1000 rows and require a real instance name', () => {
   assert.deepEqual(decodeArcheryParams(''), { instanceName: '', queryLimit: '1000', warning: null });

@@ -952,7 +952,7 @@ pub async fn count_query_page(
     }
 }
 
-/// 导出「重新查询全量」：重新执行原始 SQL，再从本次执行的完整缓存导出。
+/// 导出「重新查询全量」：Archery 逐页写盘，其他驱动从本次执行的完整缓存导出。
 ///
 /// 只允许可安全重跑的单条只读查询；受现有缓存配额约束，超限时明确拒绝，
 /// 绝不静默漏行，也不把“读取完成”当成“可完整导出”。用户的编辑器内容不被改写。
@@ -960,7 +960,21 @@ pub async fn count_query_page(
 pub async fn export_query_requery(
     window: tauri::WebviewWindow, state: State<'_, AppState>,
     opts: ExportOptions, sql: String, owner_id: String, namespace: String,
+    page_size: Option<u64>, task_id: Option<String>,
 ) -> CmdResult<u64> {
+    if saved_config(&state, &opts.connection_id)?.kind.id() == "archery" {
+        let activity = state.activity.enter()?;
+        let ordinary = state.manual_transactions.ordinary(&[&opts.connection_id]).await?;
+        if opts.schema != namespace || owner_id.trim().is_empty() { return Err(AppError::new("查询结果的数据库或页面身份无效")); }
+        protect_saved_export_path(&state, &opts.file)?;
+        let (_, db) = query_db(&state, &opts.connection_id, Some(&namespace)).await?;
+        let size = page_size.unwrap_or(200);
+        let task = task_id.unwrap_or_else(|| format!("query_export_{}", uuid::Uuid::new_v4().simple()));
+        return owned_tool_task(Box::pin(async move {
+            let db::Db::Http(http) = db.as_ref() else { anyhow::bail!("查询结果导出适配器不可用") };
+            crate::transfer::export_archery_query(http, &opts, &sql, size, &task).await
+        }), (activity, ordinary)).await;
+    }
     export_query_requery_service(&state, opts, &sql, &owner_id, &namespace, window.label()).await
 }
 
@@ -1579,7 +1593,7 @@ pub async fn run_import(
 /// Archery 查询结果不代表全量，也不授予独立导出权限。
 fn require_export_capability(kind: &DbKind) -> CmdResult<()> {
     if kind.id() == "archery" {
-        return Err(AppError::coded("ARCHERY_EXPORT_UNSUPPORTED", "Archery 连接本期仅查询，不支持文件导出；请在 Archery 平台按其导出权限处理"));
+        return Err(AppError::coded("ARCHERY_EXPORT_UNSUPPORTED", "Archery 不支持表级或整库导出；请在查询页按平台下载权限导出结果"));
     }
     Ok(())
 }
@@ -1697,9 +1711,15 @@ pub(crate) async fn export_query_spooled_service(
     let kind = state.store.connections().into_iter().find(|c| c.id == opts.connection_id)
         .map(|c| c.kind)
         .ok_or_else(|| AppError::coded("CONNECTION_NOT_FOUND", "连接不存在"))?;
-    require_export_capability(&kind)?;
+    if kind.id() != "archery" { require_export_capability(&kind)?; }
     crate::transfer::validate_export(&opts)?;
     let spool = crate::query_spool::authorize(spool_id, &opts.connection_id, owner_id, namespace, principal)?;
+    if kind.id() == "archery" {
+        if !matches!(opts.format.as_str(), "csv" | "json") { return Err(AppError::new("查询结果仅支持CSV/JSON")); }
+        let db = ensure_db(state, &opts.connection_id).await?;
+        let db::Db::Http(http) = db.as_ref() else { return Err(AppError::new("下载权限适配器不可用")); };
+        http.archery_require_query_download().await?;
+    }
     let set = spool.set(index)?;
     let names = set.names();
     crate::transfer::validate_names(&names)?;

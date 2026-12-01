@@ -559,8 +559,8 @@ export const api = {
       { connectionId, sql, after, limit, namespace },
     ),
   /** 导出时重新查询全量（仅可安全重跑的单条只读语句；超配额明确拒绝）。 */
-  exportQueryRequery: (opts: ExportOptions, sql: string, ownerId: string, namespace: string) =>
-    call<number>("export_query_requery", { opts, sql, ownerId, namespace }),
+  exportQueryRequery: (opts: ExportOptions, sql: string, ownerId: string, namespace: string, pageSize?: number, taskId?: string) =>
+    call<number>("export_query_requery", { opts, sql, ownerId, namespace, ...(pageSize === undefined ? {} : { pageSize }), ...(taskId ? { taskId } : {}) }),
   previewCsv: (path: string, delimiter: string, encoding: string, limit: number) =>
     call<[string[], string[][]]>("preview_csv", { path, delimiter, encoding, limit }),
   runTransfer: (opts: TransferOptions) => call<number>("run_transfer", { opts }),

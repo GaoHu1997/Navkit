@@ -10,6 +10,19 @@ export interface ArcheryTableMetadata {
   sections: { title: string; sql: string; columns: string[]; rows: (string | null)[][] }[];
   ddl: string;
   warnings: string[];
+  columns: import("./types").ColumnInfo[];
+}
+
+/** 只使用服务端核对的SQL Server关系身份和可见字段，不拼接用户SQL片段。 */
+export function archeryTableQuery(metadata: ArcheryTableMetadata): string {
+  const quote = (name: string) => {
+    if (!name || /[\u0000-\u001f\u007f]/.test(name)) throw new Error("表或字段名称无效");
+    return `[${name.replaceAll("]", "]]")}]`;
+  };
+  if (!metadata.columns?.length) throw new Error("没有可见字段，无法生成查询");
+  const projection = metadata.columns.map(column => quote(column.name)).join(", ");
+  const primary = metadata.columns.filter(column => column.primary_key).map(column => quote(column.name));
+  return `SELECT ${projection} FROM ${quote(metadata.schema)}.${quote(metadata.table)}${primary.length ? ` ORDER BY ${primary.join(", ")}` : ""};`;
 }
 
 export interface ArcheryParamDecodeResult extends ArcheryConnectionParams {

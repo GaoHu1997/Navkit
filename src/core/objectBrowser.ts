@@ -73,13 +73,13 @@ export function objectTools(category: ObjectType, selected: BrowserObject | null
   }
   const tools = [make("object-new", `新建${objectLabel(category === "folder" ? "table" : category)}`, "new_table", objectCapability(cfg, category === "folder" ? "table" : category, "create"))];
   if (category === "function") tools.push(make("object-new-procedure", "新建存储过程", "new_table", objectCapability(cfg, "procedure", "create")));
-  tools.push(make("object-open", type === "function" || type === "procedure" ? "打开定义" : `打开${label}`, "open_table", selection || (cfg?.kind === "archery" && type !== "query" ? "Archery 不支持分页表浏览，请选择数据库后新建查询" : ["function", "procedure"].includes(type) ? objectCapability(cfg, type, "design") : null)));
+  tools.push(make("object-open", cfg?.kind === "archery" && type === "table" ? "查询数据" : type === "function" || type === "procedure" ? "打开定义" : `打开${label}`, "open_table", selection || (cfg?.kind === "archery" && !["query", "table"].includes(type) ? "Archery 数据打开首期支持 SQL Server 表" : ["function", "procedure"].includes(type) ? objectCapability(cfg, type, "design") : null)));
   if (category === "query") {
     tools.push(make("object-rename", "重命名", "design_table", selection));
   } else tools.push(make("object-design", cfg?.kind === "archery" && type === "table" ? "查看结构" : `设计${label}`, "design_table", selection || objectCapability(cfg, type, "design")));
   tools.push(make("object-delete", `删除${label}`, "delete_table", selection || objectCapability(cfg, type, "delete")));
   if (category === "table" || category === "folder") tools.push(make("object-import", "导入", "import_wizard", selection || (type !== "table" ? "只有表支持导入" : cfg?.read_only ? "此连接只读" : null)));
-  if (["table", "view", "folder"].includes(category)) tools.push(make("object-export", "导出", "export_wizard", cfg?.kind === "archery" ? "Archery 本期不支持文件导出，请在平台按导出权限处理" : !["table", "view"].includes(type) ? "请选择表或视图" : null));
+  if (["table", "view", "folder"].includes(category)) tools.push(make("object-export", "导出", "export_wizard", cfg?.kind === "archery" ? "Archery 不支持表级或整库导出；请在查询页导出结果" : !["table", "view"].includes(type) ? "请选择表或视图" : null));
   tools.push(
     { id: "object-search", label: "搜索对象", icon: "btn_search", iconOnly: true, alignRight: true },
     { id: "refresh", label: "刷新", icon: "dbn_refresh", iconOnly: true },

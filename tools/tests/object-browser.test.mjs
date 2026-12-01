@@ -14,7 +14,7 @@ async function module(file) {
   return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
 }
 const { objectKey, objectLabel: catalogObjectLabel } = await module('src/core/object-catalog.ts');
-const helpers = { ...await module('src/core/savedQueries.ts'), ...await module('src/core/objectBrowser.ts'), ...await module('src/core/execution.ts'), ...await module('src/core/queryResultPages.ts'), ...await module('src/core/object-catalog-loader.ts'), ...await module('src/core/object-navigation.ts'), ...await module('src/core/routine-editor.ts'), ...await module('src/core/routine-create.ts'), objectKey, catalogObjectLabel };
+const helpers = { ...await module('src/core/archery-connection.ts'), ...await module('src/core/savedQueries.ts'), ...await module('src/core/objectBrowser.ts'), ...await module('src/core/execution.ts'), ...await module('src/core/queryResultPages.ts'), ...await module('src/core/object-catalog-loader.ts'), ...await module('src/core/object-navigation.ts'), ...await module('src/core/routine-editor.ts'), ...await module('src/core/routine-create.ts'), objectKey, catalogObjectLabel };
 const liveHarnesses = new Set();
 function disposeHarness(h) {
   const errors = [];
@@ -256,12 +256,14 @@ test('未选择禁用行操作，工具栏按类别控制向导与只读能力',
   assert(helpers.objectTools('view', { name: 'v', type: 'view' }, cfg({ read_only: true })).find(t => t.id === 'object-delete').disabled);
   assert(!helpers.objectTools('query', { name: 'q', type: 'query', favorite: favorite('q', 'one') }, cfg({ read_only: true })).find(t => t.id === 'object-delete').disabled);
 });
-test('Archery 对象操作只读且不开放分页浏览和文件导出，查询对象仍可打开', async () => {
+test('Archery 表进入查询数据入口，目录失败不查询且导入导出保持拒绝', async () => {
   const archery = cfg({ kind: 'archery', read_only: true });
   const tools = helpers.objectTools('table', { name: 'items', type: 'table' }, archery);
-  for (const id of ['object-new', 'object-open', 'object-delete', 'object-import', 'object-export']) {
+  for (const id of ['object-new', 'object-delete', 'object-import', 'object-export']) {
     assert.equal(tools.find(item => item.id === id)?.disabled, true, id);
   }
+  assert.equal(tools.find(item => item.id === 'object-open').disabled, false);
+  assert.equal(tools.find(item => item.id === 'object-open').label, '查询数据');
   assert.equal(tools.find(item => item.id === 'object-design').disabled, false);
   assert.equal(tools.find(item => item.id === 'object-design').label, '查看结构');
   assert.equal(helpers.objectTools('query', { name: 'saved', type: 'query' }, archery).find(item => item.id === 'object-open').disabled, false);
@@ -271,10 +273,10 @@ test('Archery 对象操作只读且不开放分页浏览和文件导出，查询
   assert.equal(h.app.tabs.length, count);
   h.app.importExportTarget = () => ({ connId: 'own', schema: 'one', table: 'items' });
   h.app.cmdExport(false); h.app.cmdImport(false);
-  assert(h.notices.some(([, text]) => text.includes('不支持分页表浏览')));
-  assert(h.notices.some(([, text]) => text.includes('不支持文件导出')));
+  assert(h.notices.some(([, text]) => text.includes('打开 Archery 表查询失败')));
+  assert(h.notices.some(([, text]) => text.includes('不支持表级或整库导出')));
   assert(h.notices.some(([, text]) => text.includes('不支持导入')));
-  assert.equal(h.dialogs.length, 0); assert.equal(h.calls.length, 0);
+  assert.equal(h.dialogs.length, 0); assert.equal(h.calls.filter(call => call[0] === 'executeSql').length, 0);
 });
 
 test('Archery 查看结构进入独立只读窗口，保留连接数据库与带 schema 表名', async () => {
@@ -283,6 +285,48 @@ test('Archery 查看结构进入独立只读窗口，保留连接数据库与带
   await h.app.openStructureTab('own', 'SalesDb', '[Sales].[Order.Items]');
   assert.equal(h.app.tabs.length, before);
   assert.deepEqual(h.calls, [['archeryMetadata', 'own', 'SalesDb', '[Sales].[Order.Items]']]);
+});
+
+test('Archery 打开表创建查询页并执行生成的SQL，重复打开不重查', async () => {
+  const h = harness({ getArcheryTableMetadata: async (...args) => {
+    h.calls.push(['metadata', ...args]);
+    return { database: 'SalesDb', schema: 'Sales', table: 'Order.Items', columns: [{ name: 'ID', primary_key: true }, { name: 'name', primary_key: false }] };
+  } });
+  h.app.connections[0] = cfg({ kind: 'archery', read_only: true });
+  h.app.renderTabs = () => {
+    const tab = h.app.tabs.find(tab => tab.id === h.app.activeTabId);
+    if (tab?.kind === 'query' && !h.app.views.has(tab.id)) {
+      const view = Object.create(h.env.classes.QueryTabView.prototype);
+      view.execute = async (sql, selected) => h.calls.push(['execute-query', sql, selected, tab.schema]);
+      view.destroy = () => {};
+      h.app.views.set(tab.id, view);
+    }
+  };
+  await h.app.openTableTab('own', 'SalesDb', '[Sales].[Order.Items]', 'table');
+  const tab = h.app.tabs.at(-1);
+  assert.equal(tab.kind, 'query'); assert.equal(tab.objectType, 'table'); assert.equal(tab.schema, 'SalesDb');
+  assert.equal(tab.sql, 'SELECT [ID], [name] FROM [Sales].[Order.Items] ORDER BY [ID];');
+  assert.deepEqual(h.calls.filter(call => call[0] === 'execute-query'), [['execute-query', tab.sql, false, 'SalesDb']]);
+  await h.app.openTableTab('own', 'SalesDb', '[Sales].[Order.Items]', 'table');
+  assert.equal(h.calls.filter(call => call[0] === 'execute-query').length, 1);
+});
+
+test('Archery 目录拒绝、重复点击和连接变化不会发送数据SQL', async () => {
+  const pending = deferred();
+  const h = harness({ getArcheryTableMetadata: async () => pending.promise });
+  h.app.connections[0] = cfg({ kind: 'archery', read_only: true });
+  const opening = h.app.openTableTab('own', 'SalesDb', '[Sales].[Items]', 'table');
+  await flush();
+  await h.app.openTableTab('own', 'SalesDb', '[Sales].[Items]', 'table');
+  h.app.connections[0] = cfg({ kind: 'archery', read_only: true, name: '变更后的连接' });
+  pending.resolve({ database: 'SalesDb', schema: 'Sales', table: 'Items', columns: [{ name: 'ID', primary_key: true }] });
+  await opening;
+  assert.equal(h.app.tabs.length, 1);
+  const denied = harness({ getArcheryTableMetadata: async () => { throw new Error('权限拒绝'); } });
+  denied.app.connections[0] = cfg({ kind: 'archery', read_only: true });
+  await denied.app.openTableTab('own', 'SalesDb', '[Sales].[Items]', 'table');
+  assert.equal(denied.app.tabs.length, 1);
+  assert.match(denied.notices[0][1], /权限拒绝/);
 });
 
 test('方言模板确实创建指定对象，标识符转义且不预先删除', () => {

@@ -303,7 +303,7 @@ function queryHarness(bindings = {}) {
     planQueryPagination: async () => ({ mode: 'unsupported', sql: null, reason: 'fixture explicit unsupported' }),
     countServerQueryPage: async () => ({ supported: false, total: null, reason: 'fixture no count' }),
     planQueryKeyset: async () => ({ supported: false, reason: 'fixture no keyset' }),
-    exportQueryRequery: async (opts, sql, owner, namespace) => { calls.push(['export-requery', plain(opts), sql, owner, namespace]); return 10001; },
+    exportQueryRequery: async (opts, sql, owner, namespace, pageSize, taskId) => { calls.push(['export-requery', plain(opts), sql, owner, namespace, ...(pageSize === undefined ? [] : [pageSize, taskId])]); return 10001; },
     executionCapabilities: async () => ({ cancel: { level: 'unsupported', reason: 'fixture 不支持取消' } }),
     executeSqlV2: async request => {
       try { return { execution_id: request.execution_id, state: 'succeeded', result: await api.executeSql(request.connection_id, request.sql, request.namespace || undefined, request.transaction_owner ?? undefined) }; }
@@ -1071,7 +1071,7 @@ function archeryPaginationHarness({ rows = 6, returned = 2, originalLimit = null
   h.api.planQueryPagination = async (id, sql, limit, offset, namespace) => {
     h.calls.push(['plan-page', id, sql, limit, offset, namespace]);
     if (originalLimit !== null && offset >= originalLimit) return { mode: 'page', sql: null, limit: 2, empty: true };
-    const take = Math.min(2, originalLimit === null ? 2 : originalLimit - offset);
+    const take = Math.min(limit, 2, originalLimit === null ? 2 : originalLimit - offset);
     return { mode: 'page', sql: `PAGE ${offset} ${take}`, limit: take, empty: false };
   };
   h.api.executeSql = async (id, sql, namespace) => {
@@ -1083,7 +1083,7 @@ function archeryPaginationHarness({ rows = 6, returned = 2, originalLimit = null
   return h;
 }
 
-test('Archery max/single result executes original SQL once and paginates returned rows without rewriting or COUNT', async () => {
+test('显式single回执保持兼容，不误称服务器分页（已识别Archery规划改用page）', async () => {
   const h = archeryPaginationHarness();
   h.api.planQueryPagination = async () => ({ mode: 'single', sql: null, reason: '平台授权上限' });
   h.api.executeSql = async (id, sql, namespace) => {
@@ -1101,7 +1101,36 @@ test('Archery max/single result executes original SQL once and paginates returne
   assert(!h.notices.some(([, message]) => message.includes('不支持服务器分页')));
 });
 
-test('Archery query paging uses scoped planned SQL, platform page cap and cached previous pages without COUNT/keyset/export', async () => {
+test('Archery 执行前选择小页，超8MiB失败后不自动重放，缩页再运行', async () => {
+  const h = archeryPaginationHarness();
+  h.view.renderResultPager();
+  assert.deepEqual(h.view.archeryPageSizeSelect.children.map(option => option.value), ['1', '10', '50', '100', '200', '500', '1000', '2000']);
+  assert.equal(h.view.archeryPageSizeSelect.parentElement.style.display, 'inline-flex');
+  h.view.archeryPageSizeSelect.value = '10'; h.view.archeryPageSizeSelect.fire('change');
+  assert.equal(h.count('execute'), 0);
+  let refused = true;
+  const original = h.api.executeSql;
+  h.api.executeSql = async (...args) => {
+    if (refused) { h.calls.push(['execute', ...args]); throw new Error('Archery 单次响应超过 8 MiB 上限'); }
+    return original(...args);
+  };
+  await h.view.execute(h.sql, false);
+  assert.equal(h.count('execute'), 1);
+  assert.equal(h.calls.find(call => call[0] === 'plan-page')[3], 10);
+  assert.equal(h.view.requestedPageSize, 10);
+  assert.equal(h.view.archeryPageSizeSelect.disabled, false);
+  assert.match(h.view.lastMessages[0].text, /8 MiB/);
+  h.view.archeryPageSizeSelect.value = '1'; h.view.archeryPageSizeSelect.fire('change');
+  assert.equal(h.count('execute'), 1);
+  refused = false; await h.view.execute(h.sql, false);
+  assert.equal(h.calls.filter(call => call[0] === 'plan-page').at(-1)[3], 1);
+  h.view.running = true; h.view.renderResultPager();
+  h.view.archeryPageSizeSelect.value = '50'; h.view.archeryPageSizeSelect.fire('change');
+  assert.equal(h.view.requestedPageSize, 1);
+  h.view.running = false; h.view.destroy();
+});
+
+test('Archery query paging keeps scope/cached pages and only query result export reexecutes original SQL', async () => {
   const h = archeryPaginationHarness();
   await h.view.execute(h.sql, false);
   assert.equal(h.calls.find(c => c[0] === 'execute')[2], 'PAGE 0 2');
@@ -1115,8 +1144,15 @@ test('Archery query paging uses scoped planned SQL, platform page cap and cached
   assert.equal(h.count('execute'), 2);
   assert.deepEqual(plain(h.tab.results.sets[0].rows), [['1'], ['2']]);
   for (const type of ['keyset-info', 'plan-keyset', 'count-page']) assert.equal(h.count(type), 0, type);
-  await assert.rejects(h.view.exportResultSnapshot(exportOptions, h.view.captureResultExport()), /Archery.*不支持文件导出/);
-  for (const type of ['export-spool', 'export-loaded', 'export-requery']) assert.equal(h.count(type), 0, type);
+  const snapshot = h.view.captureResultExport();
+  h.view.editor.sql = 'SELECT changed_later FROM elsewhere';
+  await h.view.exportResultSnapshot({ ...exportOptions, query_page_size: 10, query_task_id: 'export_fixture' }, snapshot);
+  assert.equal(h.count('export-requery'), 1);
+  const exported = h.calls.find(call => call[0] === 'export-requery');
+  assert.equal(exported[2], h.sql); assert.equal(exported[4], 'tenant_a'); assert.equal(exported[5], 10); assert.equal(exported[6], 'export_fixture');
+  for (const type of ['export-spool', 'export-loaded']) assert.equal(h.count(type), 0, type);
+  await h.view.loadResultPage('next');
+  await assert.rejects(h.view.exportResultSnapshot(exportOptions, snapshot), /结果已经替换/);
   h.view.destroy();
 });
 

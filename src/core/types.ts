@@ -355,6 +355,9 @@ export interface ImportTaskOptions extends ImportOptions {
 }
 
 export interface ExportOptions {
+  /** 仅查询结果向导使用；表级导出不消费该字段。 */
+  query_page_size?: number;
+  query_task_id?: string;
   connection_id: string;
   schema: string;
   table: string;

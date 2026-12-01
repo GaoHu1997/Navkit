@@ -4,9 +4,7 @@
 
 开工后整份移到 [`../active/`](../active/)，本目录不留已开工项。
 
-| 计划 | 内容 | 进入条件 |
-|---|---|---|
-| — | 当前无待确认的 Archery 计划；max / SQL Server 元数据结论已归档到 [PRODUCT-STATE.md](../completed/PRODUCT-STATE.md) | — |
+PL-33查询结果导出已开发并归档至[产品状态](../completed/PRODUCT-STATE.md)，真实平台下载许可与SQL Server仍待现场验收。
 
 ## 归档备忘（下一步候选，未立项）
 

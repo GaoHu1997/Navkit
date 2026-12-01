@@ -49,6 +49,326 @@ fn login() -> Vec<Reply> {
     ]
 }
 
+fn download_reply(allowed: bool) -> Reply {
+    Reply { path: "GET /prefix/sqlquery/ ", status: 200, headers: "Content-Type: text/html\r\n",
+        body: format!("<form id=\"form-sqlquery\"><pre id=\"sql_content_editor\"></pre></form>\nvar showExport = {}===1\n", if allowed { 1 } else { 0 }),
+        contains: vec!["sessionid=loggedSession"] }
+}
+
+#[test]
+fn archery_query_download_permission_requires_platform_projection() {
+    assert!(query_download_permission(&download_reply(true).body).is_ok());
+    for html in [
+        download_reply(false).body,
+        "var showExport=1===1".into(),
+        download_reply(true).body.replace("1===1", "true"),
+        download_reply(true).body + "\nvar showExport=0===1",
+        "<html>login</html>".into(),
+    ] {
+        assert!(query_download_permission(&html).is_err());
+    }
+}
+
+fn export_options(file: &std::path::Path, format: &str) -> crate::models::ExportOptions {
+    crate::models::ExportOptions {
+        connection_id: "fixture".into(),
+        schema: "SalesDb".into(),
+        table: "result".into(),
+        file: file.to_str().unwrap().into(),
+        format: format.into(),
+        delimiter: ",".into(),
+        has_header: true,
+        encoding: "utf8".into(),
+        where_clause: None,
+        limit: None,
+    }
+}
+
+#[tokio::test]
+async fn archery_query_export_requires_mssql_and_order_without_data_requests() {
+    let server = Server::start(login()).await;
+    let adapter = Archery::connect(&server.request()).await.unwrap();
+    *adapter.instance_kind.lock().await = Some("mssql".into());
+    assert!(adapter
+        .archery_validate_query_export("SELECT ID FROM dbo.t ORDER BY ID")
+        .await
+        .is_ok());
+    assert!(adapter
+        .archery_validate_query_export("SELECT TOP 0 ID FROM dbo.t")
+        .await
+        .is_ok());
+    for sql in [
+        "SELECT ID FROM dbo.t",
+        "DELETE FROM dbo.t",
+        "SELECT ID FROM dbo.t; SELECT 1",
+    ] {
+        assert!(
+            adapter.archery_validate_query_export(sql).await.is_err(),
+            "{sql}"
+        );
+    }
+    for kind in ["mysql", "", "pgsql"] {
+        *adapter.instance_kind.lock().await = Some(kind.into());
+        assert!(adapter
+            .archery_validate_query_export("SELECT ID FROM dbo.t ORDER BY ID")
+            .await
+            .is_err());
+    }
+    server.assert_count(2).await;
+}
+
+#[tokio::test]
+async fn archery_query_export_short_pages_keep_offset_and_user_row_limit() {
+    let root = std::env::temp_dir().join(format!("navkit-query-export-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let target = root.join("result.json");
+    let mut replies = login();
+    replies.push(reply(
+        "GET /prefix/instance/instance_resource/?",
+        json!({"status":0,"data":["SalesDb"]}),
+    ));
+    replies.push(download_reply(true));
+    replies.push(mssql_kind_reply());
+    for (offset, take, rows) in [
+        (5, 3, json!([[6, "首行"]])),
+        (6, 2, json!([[7, "中间"], [8, "末尾"]])),
+    ] {
+        if offset > 5 {
+            replies.push(download_reply(true));
+        }
+        let mut page = reply(
+            "POST /prefix/query/ ",
+            json!({"status":0,"data":{"column_list":["ID","Name"],"rows":rows}}),
+        );
+        page.contains = if take == 3 {
+            vec!["OFFSET+5+ROWS+FETCH+NEXT+3+ROWS+ONLY"]
+        } else {
+            vec!["OFFSET+6+ROWS+FETCH+NEXT+2+ROWS+ONLY"]
+        };
+        replies.push(page);
+    }
+    replies.push(download_reply(true));
+    let count = replies.len();
+    let server = Server::start(replies).await;
+    let request = server.request();
+    let http = crate::http_db::HttpDb::connect(request.kind.clone(), &request)
+        .await
+        .unwrap();
+    let mut options = export_options(&target, "json");
+    options.limit = Some(3);
+    let task = format!("export_{}", uuid::Uuid::new_v4().simple());
+    assert_eq!(
+        crate::transfer::export_archery_query(
+            &http,
+            &options,
+            "SELECT ID, Name FROM dbo.t ORDER BY ID OFFSET 5 ROWS FETCH NEXT 10 ROWS ONLY",
+            5,
+            &task
+        )
+        .await
+        .unwrap(),
+        3
+    );
+    let rows: Value = serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(rows[2]["Name"], json!("末尾"));
+    server.assert_count(count).await;
+    assert!(
+        root.starts_with(std::env::temp_dir())
+            && root
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("navkit-query-export-")
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn archery_query_export_streams_over_100_mib_preserves_rows_and_query_range() {
+    let root = std::env::temp_dir().join(format!("navkit-query-export-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let target = root.join("result.csv");
+    let mut replies = login();
+    replies.push(reply(
+        "GET /prefix/instance/instance_resource/?",
+        json!({"status":0,"data":["SalesDb"]}),
+    ));
+    replies.push(download_reply(true));
+    replies.push(mssql_kind_reply());
+    let payload = "X".repeat(900_000);
+    for page in 0..15 {
+        if page > 0 {
+            replies.push(download_reply(true));
+        }
+        let mut response = reply(
+            "POST /prefix/query/ ",
+            json!({"status":0,"data":{"column_list":["ID","Value","Empty"],
+            "rows": (0..8).map(|row| json!([page*8+row, if page == 0 && row == 0 { "中文,\"引号\"\n换行" } else { &payload }, null])).collect::<Vec<_>>()}}),
+        );
+        response.contains = vec![
+            "db_name=SalesDb",
+            "limit_num=0",
+            "FETCH+NEXT+8+ROWS+ONLY",
+            "%27KeepCase%27",
+            "%5BName%5D",
+        ];
+        replies.push(response);
+    }
+    replies.push(download_reply(true));
+    let count = replies.len();
+    let server = Server::start(replies).await;
+    let mut request = server.request();
+    request.params = "instance_name=approved-instance;query_limit=max".into();
+    let http = crate::http_db::HttpDb::connect(request.kind.clone(), &request)
+        .await
+        .unwrap();
+    let options = export_options(&target, "csv");
+    let task = format!("export_{}", uuid::Uuid::new_v4().simple());
+    let result = crate::transfer::export_archery_query(&http, &options,
+        "SELECT TOP 120 [ID], [Name] AS [Value], NULL AS [Empty] FROM [Sales].[Items] WHERE [Kind] = 'KeepCase' ORDER BY [ID]", 8, &task).await.unwrap();
+    assert_eq!(result, 120);
+    assert!(std::fs::metadata(&target).unwrap().len() > 100 * 1024 * 1024);
+    let bytes = std::fs::read(&target).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.contains("\"中文,\"\"引号\"\"\n换行\""));
+    assert!(text.ends_with("\\N\r\n"));
+    assert_eq!(
+        crate::transfer::task_progress(&task).unwrap().processed,
+        120
+    );
+    server.assert_count(count).await;
+    assert!(
+        root.starts_with(std::env::temp_dir())
+            && root
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("navkit-query-export-")
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn archery_query_export_json_null_and_failure_never_publish_partial_file() {
+    for mode in [
+        "json",
+        "denied",
+        "unknown",
+        "revoked",
+        "oversize",
+        "duplicate",
+        "columns",
+        "cancel",
+    ] {
+        let root =
+            std::env::temp_dir().join(format!("navkit-query-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join("result.json");
+        let mut replies = login();
+        replies.push(reply(
+            "GET /prefix/instance/instance_resource/?",
+            json!({"status":0,"data":["SalesDb"]}),
+        ));
+        let mut permission = download_reply(mode != "denied");
+        if mode == "unknown" {
+            permission.body = "<html>unsupported version</html>".into();
+        }
+        replies.push(permission);
+        if !matches!(mode, "denied" | "unknown") {
+            replies.push(mssql_kind_reply());
+            let mut first = reply(
+                "POST /prefix/query/ ",
+                json!({"status":0,"data":{"column_list":["ID","Value"],"rows":[[1,null],[2,"中文\"\n"]]}}),
+            );
+            if mode == "oversize" {
+                first.body = "x".repeat(MAX_RESPONSE_BYTES + 1);
+            }
+            replies.push(first);
+            if !matches!(mode, "oversize" | "cancel") {
+                replies.push(download_reply(mode != "revoked"));
+                if mode != "revoked" {
+                    replies.push(reply("POST /prefix/query/ ", match mode {
+                        "duplicate" => json!({"status":0,"data":{"column_list":["ID","Value"],"rows":[[1,null],[2,"中文\"\n"]]}}),
+                        "columns" => json!({"status":0,"data":{"column_list":["Other"],"rows":[[3]]}}),
+                        _ => json!({"status":0,"data":{"column_list":["ID","Value"],"rows":[]}}),
+                    }));
+                    if mode == "duplicate" {
+                        replies.push(download_reply(true));
+                        replies.push(reply(
+                            "POST /prefix/query/ ",
+                            json!({"status":0,"data":{"column_list":["ID","Value"],"rows":[]}}),
+                        ));
+                    }
+                    if mode == "json" || mode == "duplicate" {
+                        replies.push(download_reply(true));
+                    }
+                }
+            }
+        }
+        let count = replies.len();
+        let server = Server::start(replies).await;
+        let request = server.request();
+        let http = crate::http_db::HttpDb::connect(request.kind.clone(), &request)
+            .await
+            .unwrap();
+        let task = format!("export_{}", uuid::Uuid::new_v4().simple());
+        let control = task.clone();
+        let cancellation = if mode == "cancel" {
+            Some(tokio::spawn(async move {
+                loop {
+                    if crate::transfer::task_progress(&control).is_ok() {
+                        crate::transfer::cancel_task(&control).unwrap();
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }))
+        } else {
+            None
+        };
+        let result = crate::transfer::export_archery_query(
+            &http,
+            &export_options(&target, "json"),
+            "SELECT ID, Value FROM dbo.t ORDER BY ID",
+            2,
+            &task,
+        )
+        .await;
+        if let Some(cancel) = cancellation {
+            cancel.await.unwrap();
+        }
+        if mode == "json" || mode == "duplicate" {
+            assert_eq!(result.unwrap(), if mode == "duplicate" { 4 } else { 2 });
+            let rows: Value = serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+            assert!(rows[0]["Value"].is_null());
+            assert_eq!(rows[1]["Value"], json!("中文\"\n"));
+        } else {
+            assert!(result.is_err(), "{mode}");
+            assert!(!target.exists(), "{mode}");
+        }
+        assert!(!std::fs::read_dir(&root).unwrap().any(|file| file
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
+        if mode != "cancel" {
+            server.assert_count(count).await;
+        }
+        assert!(
+            root.starts_with(std::env::temp_dir())
+                && root
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("navkit-query-export-")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 struct Server {
     url: String,
     count: Arc<AtomicUsize>,
@@ -170,6 +490,8 @@ impl Server {
 }
 
 const SUPPORTED_QUERIES: &[&str] = &[
+    "SELECT [ID] FROM [dbo].[Users] ORDER BY [ID] OFFSET 0 ROWS FETCH NEXT 200 ROWS ONLY",
+    "SELECT [ID] FROM [dbo].[Users] WHERE (SELECT TOP 1 0) = 0 ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 200 ROWS ONLY",
     "SELECT TOP (5) [id], [显示名称] FROM [sales].[Order.Items] ORDER BY [id]",
     "SELECT N'中文' FROM [dbo].[users]",
     "SELECT * FROM t LIMIT 1 OFFSET 1",
@@ -185,6 +507,12 @@ const SUPPORTED_QUERIES: &[&str] = &[
 ];
 
 const REJECTED_QUERIES: &[&str] = &[
+    "SELECT id FROM t ORDER BY id OFFSET 0 ROWS FETCH NEXT 0 ROWS ONLY",
+    "SELECT id FROM t ORDER BY id OFFSET 0 ROWS FETCH NEXT (SELECT TOP 1 5) ROWS ONLY",
+    "SELECT id FROM t WHERE (SELECT TOP 1 0 FROM secrets) = 0",
+    "SELECT id FROM t ORDER BY (SELECT secret FROM secrets)",
+    "SELECT id FROM t WHERE (SELECT TOP 1 dangerous()) = 0",
+    "SELECT TOP 10 id FROM t ORDER BY id OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY",
     "SELECT TOP 10 PERCENT id FROM t",
     "SELECT TOP (5) WITH TIES id FROM t ORDER BY id",
     "SELECT TOP (1+1) id FROM t",
@@ -267,6 +595,124 @@ fn archery_sql_gate_admits_common_queries_and_rejects_unproved_syntax() {
         );
     }
     assert!(validate_sql(&format!("SELECT {}1", "1+".repeat(600))).is_err());
+}
+
+#[test]
+fn archery_mssql_server_pages_preserve_top_fetch_offset_case_and_scope() {
+    let top = "SELECT TOP (250) [ID], N'MixedCase' AS [Name] FROM [Sales].[Users] ORDER BY [ID]";
+    let first = pagination::plan_mssql(top, 200, 0, None).unwrap();
+    let next = pagination::plan_mssql(top, 200, 200, None).unwrap();
+    assert_eq!(first.limit, Some(200));
+    assert_eq!(next.limit, Some(50));
+    assert!(next
+        .sql
+        .as_ref()
+        .unwrap()
+        .contains("OFFSET 200 ROWS FETCH NEXT 50 ROWS ONLY"));
+    assert!(pagination::plan_mssql(top, 200, 250, None).unwrap().empty);
+    assert!(pagination::plan_mssql(top, 0, 0, None).is_err());
+    for sql in [first.sql.unwrap(), next.sql.unwrap()] {
+        assert!(sql.contains("N'MixedCase'"));
+        assert!(sql.to_ascii_lowercase().contains(" top "));
+        let parsed = pagination::parse(&sql).unwrap();
+        assert_eq!(pagination::top_bound(&parsed).unwrap(), None);
+        validate_sql(&sql).unwrap();
+        // 固定平台filter_sql只在不含“ top ”时加TOP并整句小写。
+        let filtered = if sql.to_ascii_lowercase().contains(" top ") {
+            sql.clone()
+        } else {
+            sql.to_lowercase().replacen("select", "select top 200", 1)
+        };
+        assert_eq!(filtered, sql);
+    }
+    let bounded = pagination::plan_mssql(
+        "SELECT id FROM t ORDER BY id OFFSET 7 ROWS FETCH NEXT 12 ROWS ONLY",
+        10,
+        10,
+        Some(5),
+    )
+    .unwrap();
+    assert_eq!(bounded.limit, Some(2));
+    assert!(bounded
+        .sql
+        .unwrap()
+        .contains("OFFSET 17 ROWS FETCH NEXT 2 ROWS ONLY"));
+    assert!(pagination::plan_mssql("SELECT id FROM t", 200, u64::MAX, None).is_err());
+    assert!(pagination::plan_mssql("SELECT id FROM t LIMIT 10", 200, 0, None).is_err());
+    assert!(
+        pagination::plan_mssql("SELECT DISTINCT id FROM t", 200, 0, None)
+            .unwrap()
+            .sql
+            .unwrap()
+            .contains("ORDER BY 1")
+    );
+    assert!(
+        pagination::plan_mssql("SELECT TOP 0 id FROM t", 200, 0, None)
+            .unwrap()
+            .sql
+            .unwrap()
+            .contains("TOP 0")
+    );
+}
+
+#[tokio::test]
+async fn archery_mssql_multiple_pages_total_above_eight_mib_each_request_bounded() {
+    for max in [true, false] {
+        let mut replies = login();
+        replies.push(mssql_kind_reply());
+        for offset in [0, 2, 4] {
+            let mut response = reply(
+                "POST /prefix/query/ ",
+                json!({"status":0,"data":{"column_list":["ID","Payload"],"rows":[[offset,"A".repeat(2*1024*1024)],[offset+1,"B".repeat(2*1024*1024)]]}}),
+            );
+            response.contains = vec![
+                "db_name=SalesDb",
+                "FETCH+NEXT+2+ROWS+ONLY",
+                "SELECT+TOP+1+0",
+                if max { "limit_num=0" } else { "limit_num=2" },
+            ];
+            response.contains.push(match offset {
+                0 => "OFFSET+0+ROWS",
+                2 => "OFFSET+2+ROWS",
+                _ => "OFFSET+4+ROWS",
+            });
+            replies.push(response);
+        }
+        let server = Server::start(replies).await;
+        let mut request = server.request();
+        if max {
+            request.params = "instance_name=approved-instance;query_limit=max".into();
+        }
+        let adapter = Archery::connect(&request).await.unwrap();
+        let mut bytes = 0;
+        for offset in [0, 2, 4] {
+            let plan = adapter
+                .plan_query_page(
+                    "SELECT [ID], [Payload] FROM [dbo].[BigRows] ORDER BY [ID]",
+                    2,
+                    offset,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let rows = adapter
+                .run("SalesDb", "", plan.sql.as_deref().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(rows.rows.len(), 2);
+            assert_eq!(
+                rows.rows[0][0].as_deref(),
+                Some(offset.to_string().as_str())
+            );
+            bytes += rows
+                .rows
+                .iter()
+                .map(|row| row[1].as_ref().unwrap().len())
+                .sum::<usize>();
+        }
+        assert!(bytes > MAX_RESPONSE_BYTES);
+        server.assert_count(6).await;
+    }
 }
 
 #[tokio::test]
@@ -997,7 +1443,7 @@ async fn archery_user_limit_controls_request_and_response_bound_including_zero()
 }
 
 #[tokio::test]
-async fn archery_max_is_original_single_query_and_accepts_platform_budget_above_ten_thousand() {
+async fn archery_max_plans_server_page_without_full_result_fetch() {
     let mut replies = login();
     replies.push(reply(
         "GET /prefix/group/user_all_instances/",
@@ -1005,9 +1451,12 @@ async fn archery_max_is_original_single_query_and_accepts_platform_budget_above_
     ));
     let mut response = reply(
         "POST /prefix/query/ ",
-        json!({"status":0,"data":{"column_list":["id"],"rows":(0..15000).map(|n| vec![n]).collect::<Vec<_>>()}}),
+        json!({"status":0,"data":{"column_list":["id"],"rows":(0..200).map(|n| vec![n]).collect::<Vec<_>>()}}),
     );
-    response.contains = vec!["limit_num=0", "sql_content=SELECT+id+FROM+dbo.users"];
+    response.contains = vec![
+        "limit_num=0",
+        "sql_content=SELECT+id+FROM+dbo.users+LIMIT+200+OFFSET+0",
+    ];
     replies.push(response);
     let server = Server::start(replies).await;
     let mut request = server.request();
@@ -1018,16 +1467,16 @@ async fn archery_max_is_original_single_query_and_accepts_platform_budget_above_
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(plan.mode, "single");
-    assert!(plan.sql.is_none());
+    assert_eq!(plan.mode, "page");
+    assert_eq!(plan.limit, Some(200));
     assert_eq!(
         adapter
-            .run("db", "", "SELECT id FROM dbo.users")
+            .run("db", "", plan.sql.as_deref().unwrap())
             .await
             .unwrap()
             .rows
             .len(),
-        15000
+        200
     );
     server.assert_count(4).await;
 }
@@ -1360,7 +1809,7 @@ async fn archery_mssql_metadata_rejects_truncation_ambiguity_and_permission_with
 }
 
 #[tokio::test]
-async fn archery_mssql_table_list_is_schema_qualified_and_single_query_mode_is_explicit() {
+async fn archery_mssql_table_list_is_schema_qualified_and_server_page_mode_is_explicit() {
     let mut replies = login();
     replies.push(mssql_kind_reply());
     replies.push(metadata_reply(
@@ -1374,7 +1823,12 @@ async fn archery_mssql_table_list_is_schema_qualified_and_single_query_mode_is_e
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(plan.mode, "single");
+    assert_eq!(plan.mode, "page");
+    assert!(plan
+        .sql
+        .as_deref()
+        .unwrap()
+        .contains("FETCH NEXT 5 ROWS ONLY"));
     assert_eq!(
         adapter.objects("SalesDb").await.unwrap(),
         ["[dbo].[users]", "[other].[users]"]
