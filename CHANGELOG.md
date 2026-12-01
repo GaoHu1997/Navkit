@@ -8,6 +8,59 @@
 
 ---
 
+## [1.0.5] — 2026-12-01
+
+`1.0.4` 之后的补丁版本，新增 **Archery 查询平台只读连接**（LDAP 经平台登录，仅执行有限 SELECT），
+并修复其初版人为禁用 SQL 分页的问题（CR-ARCHERY-001 / BUG-ARCHERY-PAGE-001）。
+完整能力边界见 [`docs/completed/PRODUCT-STATE.md`](<docs/completed/PRODUCT-STATE.md>) §三 Archery 段落。
+
+### 新增与改进
+
+- **Archery 连接（STORY-ARCHERY-001）**：连接目录新增 Archery 类型，专用表单支持完整平台根 URL
+  （可带部署前缀与端口）、LDAP 账号密码（复用既有本地加密）、手动填写的实例名、可选默认库与
+  每次请求行数上限（1–10000，默认 1000）。适配器使用 Archery v1.11.3 传统 Django Session/CSRF 契约
+  （`login/`、`authenticate/`、`instance/instance_resource/`、`group/user_all_instances/`、`query/`），
+  不走数据库或 LDAP 直连；Session 只在内存，密码留空保留原密文。
+- **有限 SELECT 白名单**：SQL 在命令层与适配器层双门禁；允许单条 SELECT 与常用
+  WHERE/JOIN/GROUP BY/HAVING/ORDER BY、整数字面值 LIMIT/OFFSET、MySQL `LIMIT m,n` 与有限内置函数；
+  拒绝 WITH、子查询、UNION、CAST、窗口/用户函数、变量、写入/DDL/事务、锁与执行注释。
+  上限 256 KiB、512 个有效词法单元、表达式深度 64。权限、审计与脱敏仍由平台策略决定。
+- **查询窗口 SQL 分页**：保留用户原始 LIMIT/OFFSET 范围，每页取客户端预算、连接上限与原范围剩余量的
+  最小值；偏移溢出拒绝，原 LIMIT 耗尽不再发 SQL。通过 `group/user_all_instances/` 识别实例 db_type，
+  只为 MySQL / PostgreSQL / ClickHouse 生成 LIMIT/OFFSET；未知、重复或无权读取类型时回退单次有限查询。
+  各页共享 Session/namespace，平台短页按实际行数前进，旧页重查行数变化时清除后续历史重建路径；
+  总数未知且不自动 COUNT/Keyset，页脚明确「本页 N 行（平台限制，总数未知）」。
+- **能力边界（强制只读）**：保存提交与存储载入/写入强制只读，连接入口防止替代驱动参数绕过；
+  关闭事务、表数据浏览、自动 COUNT/Keyset、导入与文件导出；对象工具禁用设计/修改/表浏览，
+  仍允许本地保存查询。HTTPS 严格证书校验，禁重定向/代理/自动重试；响应体上限 8 MiB，
+  结果行数不得超请求上限；登录失效、拒绝与超时不自动重放 SQL。
+
+### 修复
+
+- **BUG-ARCHERY-PAGE-001**：初版人为禁用了 OFFSET 与查询分页；本版恢复并接通 SQL 分页链路
+  （[命令](<src-tauri/src/commands.rs>)、[HTTP 规划钩子](<src-tauri/src/http_db.rs>)、
+  [分页规划](<src-tauri/src/archery_pagination.rs>)、[查询交互](<src/core/App.ts>)）。
+- 修复测试连接禁用当前按钮后焦点丢到 body、Escape 无法关闭对话框的问题（焦点移到可用页脚按钮）。
+- 修复缓存淘汰后旧页重查行数变化导致历史起点错误（补充断链清理）。
+
+### 工程与发布
+
+- 版本号 1.0.4 → 1.0.5（`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、
+  `src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 已同步）。
+- 验证基线：`cargo test --lib archery --offline` 23 passed；前端 9 文件整轮 472 tests
+  （修复后 connection-dialog 21/0、sql-completion-execution 84/0）；`npm run build`、`cargo check --lib`、
+  `check-release.mjs --tag v1.0.5` 与 `tools/check-doc-links.py` 通过。
+
+### 已知限制
+
+- Archery 仅核对 v1.11.3 传统契约并以本地模拟测试；真实部署版本、LDAP、TLS 证书、目录/查询权限与
+  脱敏策略的现场验收仍为 ⏳（ARCHERY-ACCEPT-001）。新版 REST、自定义认证/cookie、SSO/二次认证、
+  表结构与表数据浏览、写入/事务/导入/文件导出均不支持；SQL 分页不是全厂商支持，
+  无自动 COUNT/Keyset、一致性快照或服务器取消。详见 [`docs/completed/PRODUCT-STATE.md`](<docs/completed/PRODUCT-STATE.md>) §六 第 20 条。
+- 2026-11-30 替换便携目录的 exe 为分页修复前版本（v1.0.4 二进制）；本次 GitHub 发布将重新构建 1.0.5。
+
+---
+
 ## [1.0.1] — 2026-11-16
 
 `1.0.0` 之后的第一个补丁版本，集中在 **ER 关系图重做**、**软件更新弹窗**、**表格设计器交互** 三个方向的改进，
