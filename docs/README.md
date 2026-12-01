@@ -4,8 +4,8 @@
 
 | 目录 | 放什么 | 当前状态 |
 |---|---|---|
-| [`completed/`](completed/) | **只有结果**：[产品状态](completed/PRODUCT-STATE.md)，含能力矩阵、实现归档、验收状态 | 最后核对 2026-12-01：CR-ARCHERY-002 / STORY-ARCHERY-002/003 支持 max 与首期 SQL Server 只读结构；CR-ARCHERY-003修复按页取数和打开表查询，PL-33 / STORY-ARCHERY-004支持查询页CSV/JSON分批导出；BUG-ARCHERY-COMP-001 修复表/字段/schema补全，现场待验 ⏳；v1.0.6 已正式发布（CI 与 Release Build 成功，13 资产 + `navkit-win64.json` 更新清单） |
-| [`active/`](active/) | 当前轮次：进行中的过程文档与证据日志 | 暂无 v1.0.6 发布任务（已发布并归档）；其余见 [active 索引](active/README.md) |
+| [`completed/`](completed/) | **只有结果**：[产品状态](completed/PRODUCT-STATE.md)，含能力矩阵、实现归档、验收状态 | 最后核对 2026-12-01：CR-ARCHERY-002 / STORY-ARCHERY-002/003 支持 max 与首期 SQL Server 只读结构；CR-ARCHERY-003修复按页取数和打开表查询，PL-33 / STORY-ARCHERY-004支持查询页CSV/JSON分批导出；BUG-ARCHERY-COMP-001 修复表/字段/schema补全，现场待验 ⏳；v1.0.7 已正式发布（CI 与 Release Build 成功，含 Archery 按页取数、打开表查询与查询结果导出；13 资产 + `navkit-win64.json` 更新清单） |
+| [`active/`](active/) | 当前轮次：进行中的过程文档与证据日志 | 暂无 v1.0.7 发布任务（已发布并归档）；其余见 [active 索引](active/README.md) |
 | [`planned/`](planned/) | 尚未开工的计划，含范围、非目标、进入条件 | PL-33查询结果导出及max / SQL Server 结构与补全结论已归档，现场待验边界见产品状态 |
 | [`design/`](design/) | 常驻设计输入：[设计规范 DESIGN.md](design/DESIGN.md)（唯一权威）、UI 原型与设计资产索引 | 被 `src/` 源码注释按路径引用，**不搬动** |
 
