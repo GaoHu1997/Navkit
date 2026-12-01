@@ -462,6 +462,8 @@ export const api = {
     call<DiagramMetadata>("get_diagram_metadata", { id, schemaName }),
   getTableSchema: (id: string, schemaName: string, table: string, includeRowCount?: boolean) =>
     call<import("./types").TableSchema>("get_table_schema", { id, schemaName, table, ...(includeRowCount == null ? {} : { includeRowCount }) }),
+  getArcheryTableMetadata: (id: string, schemaName: string, table: string) =>
+    call<import("./archery-connection").ArcheryTableMetadata>("get_archery_table_metadata", { id, schemaName, table }),
 
   // 数据
   pageTable: (req: PageRequest) => call<PageResult>("page_table", { req }),
@@ -534,7 +536,7 @@ export const api = {
   ) => call<number>("export_query_result", { opts, names, rows }),
   /** 查询页服务器分页规划：不执行 SQL；平台连接可读取实例类型元数据。 */
   planQueryPagination: (connectionId: string, sql: string, limit: number, offset: number, namespace = "") =>
-    call<{ mode: "page" | "unsupported"; sql: string | null; reason: string | null; limit?: number | null; empty?: boolean }>(
+    call<{ mode: "page" | "single" | "unsupported"; sql: string | null; reason: string | null; limit?: number | null; empty?: boolean }>(
       "plan_query_pagination",
       { connectionId, sql, limit, offset, namespace },
     ),

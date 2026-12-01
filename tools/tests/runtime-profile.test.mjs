@@ -24,6 +24,7 @@ class Element {
   addEventListener(name, handler) { const list = this.listeners.get(name) ?? []; list.push(handler); this.listeners.set(name, list); }
   async emit(name, extra = {}) { for (const handler of this.listeners.get(name) ?? []) await handler({ target: this, preventDefault() {}, ...extra }); }
   focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
+  contains(element) { for (let node = element; node; node = node.parentNode) if (node === this) return true; return false; }
   checkValidity() { return this.type !== 'number' || Number.isFinite(Number(this.value)) && Number(this.value) >= Number(this.min ?? 0) && Number(this.value) <= Number(this.max ?? 65535); }
   getClientRects() { for (let node = this; node; node = node.parentNode) if (node.hidden) return []; return [{}]; }
   matches(selector) {
@@ -39,7 +40,7 @@ class Element {
 function environment() {
   const document = { activeElement: null, createElement(tag) { const element = new Element(tag); element.ownerDocument = document; return element; } }; document.body = document.createElement('body');
   const ipc = [], exported = { exports: {} };
-  const context = vm.createContext({ module: exported, exports: exported.exports, document, console, TextEncoder, TextDecoder, setTimeout, clearTimeout, URL, window: { __TAURI_INTERNALS__: {}, addEventListener() {}, removeEventListener() {}, innerWidth: 1600, innerHeight: 900 }, require(name) { if (name === '@tauri-apps/api/core') return { invoke: async (command, args) => { ipc.push({ command, args }); return []; } }; if (name === '@tauri-apps/plugin-dialog') return { open: async () => null }; throw new Error(`Unexpected external boundary: ${name}`); } });
+  const context = vm.createContext({ module: exported, exports: exported.exports, document, console, TextEncoder, TextDecoder, setTimeout, clearTimeout, URL, HTMLElement: Element, formatError: (error) => error instanceof Error ? error.message : String(error), window: { __TAURI_INTERNALS__: {}, addEventListener() {}, removeEventListener() {}, innerWidth: 1600, innerHeight: 900 }, require(name) { if (name === '@tauri-apps/api/core') return { invoke: async (command, args) => { ipc.push({ command, args }); return []; } }; if (name === '@tauri-apps/plugin-dialog') return { open: async () => null }; throw new Error(`Unexpected external boundary: ${name}`); } });
   vm.runInContext(bundle, context); return { api: exported.exports, document, ipc };
 }
 const noTls = () => ({ mode: 'disable', ca: null, cert: null, key: null });

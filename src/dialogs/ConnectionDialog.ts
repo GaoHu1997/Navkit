@@ -96,9 +96,9 @@ export function openConnectionDialog(
   const archeryInstance = textInput(archeryParams?.instanceName ?? "", 280);
   archeryInstance.placeholder = "Archery 中配置的实例名称";
   archeryInstance.required = archery;
-  const archeryQueryLimit = numberInput(1000, 280);
+  const archeryQueryLimit = textInput("1000", 280);
   archeryQueryLimit.value = archeryParams?.queryLimit ?? "1000";
-  archeryQueryLimit.min = "1"; archeryQueryLimit.max = "10000"; archeryQueryLimit.step = "1";
+  archeryQueryLimit.placeholder = "1–10000 或 max（平台授权上限）";
   archeryQueryLimit.required = archery;
   const file = textInput(existing?.file ?? "", 280); file.placeholder = kind === "h2" ? "可选：文件库路径；留空使用内存库或 jdbc_url" : "数据库文件绝对路径";
   // 已保存的托管驱动版本选择（@navkit-driver-version: 前缀）：版本回填下拉，附加参数回填文本框。
@@ -159,7 +159,7 @@ export function openConnectionDialog(
   if (archery) {
     hintLine.textContent = "ⓘ Archery 只读查询限制";
     hintDetail.open = true;
-    hintText("实例名称须填写 Archery 实际名称；当前不会自动列出实例。只允许受限 SELECT，查询权限、审计脱敏以 Archery 服务端策略为准。查询行数为每次请求（含每页）上限，平台可进一步限制；支持手写 LIMIT/OFFSET，确认实例为 MySQL、PostgreSQL 或 ClickHouse 后可在查询窗口翻页，总数未知。建议使用稳定 ORDER BY；各页不是一致性快照。会话过期后需重新连接。表数据浏览、写入、事务和文件导出不支持。真实 LDAP / Archery 服务端仍待验收。");
+    hintText("实例名称须填写 Archery 实际名称。查询行数可填 1–10000 或 max；max 按平台授权上限执行原 SQL，已返回结果在本地分页。数字模式下，已识别的 MySQL、PostgreSQL、ClickHouse 支持查询服务器分页。SQL Server 支持整数 TOP、方括号名称及表结构只读查看，结果受平台权限、审计脱敏和响应大小限制。各次请求不是一致性快照；会话失效需重新连接。表数据浏览、写入、事务和文件导出不支持。真实平台仍待验收。");
   }
   if (meta?.protocol === "native") {
     hintText(`${meta.note} 附加参数支持 JSON 对象或 key=value;key=value；凭据请填常规页，不要放在未加密参数中。`);

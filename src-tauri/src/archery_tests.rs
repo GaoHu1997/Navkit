@@ -170,6 +170,8 @@ impl Server {
 }
 
 const SUPPORTED_QUERIES: &[&str] = &[
+    "SELECT TOP (5) [id], [显示名称] FROM [sales].[Order.Items] ORDER BY [id]",
+    "SELECT N'中文' FROM [dbo].[users]",
     "SELECT * FROM t LIMIT 1 OFFSET 1",
     "SELECT * FROM t LIMIT 1,2",
     "SELECT * FROM t OFFSET 0",
@@ -183,6 +185,11 @@ const SUPPORTED_QUERIES: &[&str] = &[
 ];
 
 const REJECTED_QUERIES: &[&str] = &[
+    "SELECT TOP 10 PERCENT id FROM t",
+    "SELECT TOP (5) WITH TIES id FROM t ORDER BY id",
+    "SELECT TOP (1+1) id FROM t",
+    "SELECT TOP (@n) id FROM t",
+    "SELECT TOP 1 id FROM t LIMIT 5",
     "SELECT * FROM t LIMIT -1",
     "SELECT * FROM t LIMIT 1 OFFSET -1",
     "SELECT * FROM t LIMIT 1.5",
@@ -349,6 +356,10 @@ async fn archery_session_csrf_catalog_columns_rows_and_null_are_preserved() {
     ];
     replies.push(databases);
     replies.push(reply(
+        "GET /prefix/group/user_all_instances/",
+        json!({"status":0,"data":[{"instance_name":"approved-instance","db_type":"mysql"}]}),
+    ));
+    replies.push(reply(
         "GET /prefix/instance/instance_resource/?",
         json!({"status":0,"data":["users"]}),
     ));
@@ -381,13 +392,14 @@ async fn archery_session_csrf_catalog_columns_rows_and_null_are_preserved() {
             Some("***".into())
         ]]
     );
-    server.assert_count(5).await;
+    server.assert_count(6).await;
 }
 
 #[tokio::test]
 async fn archery_writes_mutations_browse_and_export_send_zero_requests() {
     let server = Server::start(login()).await;
     let adapter = Archery::connect(&server.request()).await.unwrap();
+    *adapter.instance_kind.lock().await = Some("mysql".into());
     for sql in REJECTED_QUERIES {
         let error = adapter.run("db", "", sql).await.expect_err(sql);
         assert_eq!(
@@ -664,6 +676,10 @@ async fn archery_http_facade_uses_shared_session_for_database_switch_and_rejects
     );
     query.contains = vec!["db_name=db-two"];
     replies.push(query);
+    replies.push(reply(
+        "GET /prefix/group/user_all_instances/",
+        json!({"status":0,"data":[]}),
+    ));
     let server = Server::start(replies).await;
     let req = server.request();
     let http = crate::http_db::HttpDb::connect(req.kind.clone(), &req)
@@ -688,7 +704,7 @@ async fn archery_http_facade_uses_shared_session_for_database_switch_and_rejects
     assert!(http.rows("db-two", "users", 0, 0).await.is_err());
     assert!(http.table_columns("db-two", "users").await.is_err());
     assert!(http.export_page("db-two", "users", None, 0).await.is_err());
-    server.assert_count(4).await;
+    server.assert_count(5).await;
 }
 
 #[test]
@@ -977,5 +993,584 @@ async fn archery_user_limit_controls_request_and_response_bound_including_zero()
         let adapter = Archery::connect(&server.request()).await.unwrap();
         assert_eq!(adapter.run("db", "", sql).await.is_ok(), expected_ok);
         server.assert_count(3).await;
+    }
+}
+
+#[tokio::test]
+async fn archery_max_is_original_single_query_and_accepts_platform_budget_above_ten_thousand() {
+    let mut replies = login();
+    replies.push(reply(
+        "GET /prefix/group/user_all_instances/",
+        json!({"status":0,"data":[{"instance_name":"approved-instance","db_type":"mysql"}]}),
+    ));
+    let mut response = reply(
+        "POST /prefix/query/ ",
+        json!({"status":0,"data":{"column_list":["id"],"rows":(0..15000).map(|n| vec![n]).collect::<Vec<_>>()}}),
+    );
+    response.contains = vec!["limit_num=0", "sql_content=SELECT+id+FROM+dbo.users"];
+    replies.push(response);
+    let server = Server::start(replies).await;
+    let mut request = server.request();
+    request.params = "instance_name=approved-instance;query_limit=max".into();
+    let adapter = Archery::connect(&request).await.unwrap();
+    let plan = adapter
+        .plan_query_page("SELECT id FROM dbo.users", 200, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.mode, "single");
+    assert!(plan.sql.is_none());
+    assert_eq!(
+        adapter
+            .run("db", "", "SELECT id FROM dbo.users")
+            .await
+            .unwrap()
+            .rows
+            .len(),
+        15000
+    );
+    server.assert_count(4).await;
+}
+
+#[tokio::test]
+async fn archery_max_respects_explicit_top_and_limit_including_zero_without_replay() {
+    for (sql, rows, ok) in [
+        (
+            "SELECT TOP (2) [id] FROM [dbo].[users]",
+            json!([[1], [2]]),
+            true,
+        ),
+        ("SELECT TOP (0) id FROM dbo.users", json!([]), true),
+        ("SELECT 1 LIMIT 0", json!([[1]]), false),
+        ("SELECT 1 LIMIT 2", json!([[1], [2], [3]]), false),
+    ] {
+        let mut replies = login();
+        replies.push(reply(
+            "GET /prefix/group/user_all_instances/",
+            json!({"status":0,"data":[{"instance_name":"approved-instance","db_type":"mysql"}]}),
+        ));
+        let mut response = reply(
+            "POST /prefix/query/ ",
+            json!({"status":0,"data":{"column_list":["id"],"rows":rows}}),
+        );
+        response.contains = vec!["limit_num=0"];
+        replies.push(response);
+        let server = Server::start(replies).await;
+        let mut request = server.request();
+        request.params = "instance_name=approved-instance;query_limit=max".into();
+        let adapter = Archery::connect(&request).await.unwrap();
+        assert_eq!(adapter.run("db", "", sql).await.is_ok(), ok, "{sql}");
+        server.assert_count(4).await;
+    }
+}
+
+fn mssql_kind_reply() -> Reply {
+    reply(
+        "GET /prefix/group/user_all_instances/",
+        json!({"status":0,"data":[{"instance_name":"approved-instance","db_type":"mssql"}]}),
+    )
+}
+fn metadata_reply(columns: &[&str], rows: Value) -> Reply {
+    let mut response = reply(
+        "POST /prefix/query/ ",
+        json!({"status":0,"data":{"column_list":columns,"rows":rows}}),
+    );
+    response.contains = vec![
+        "db_name=SalesDb",
+        "limit_num=0",
+        "TOP+%282147483647%29",
+        "sessionid=loggedSession",
+    ];
+    response
+}
+fn metadata_resolve() -> Reply {
+    metadata_reply(
+        &["schema_name", "table_name", "object_id", "__total"],
+        json!([["Sales", "Order.Items", 42, 1]]),
+    )
+}
+fn metadata_columns() -> Reply {
+    metadata_reply(
+        &[
+            "column_id",
+            "column_name",
+            "type_schema",
+            "data_type",
+            "is_user_defined",
+            "max_length",
+            "numeric_precision",
+            "numeric_scale",
+            "is_nullable",
+            "is_identity",
+            "identity_seed",
+            "identity_increment",
+            "collation_name",
+            "default_name",
+            "default_value",
+            "computed_definition",
+            "is_persisted",
+            "comment",
+            "__total",
+        ],
+        json!([
+            [
+                1, "ID", "sys", "int", 0, 4, 10, 0, 0, 1, "1", "1", null, null, null, null, null,
+                "主键", 2
+            ],
+            [
+                2,
+                "名称",
+                "sys",
+                "nvarchar",
+                0,
+                80,
+                0,
+                0,
+                1,
+                0,
+                null,
+                null,
+                "Chinese_PRC_CI_AS",
+                "DF_Name",
+                "(N'中文')",
+                null,
+                null,
+                "<script>alert(1)</script>",
+                2
+            ]
+        ]),
+    )
+}
+fn metadata_indexes() -> Reply {
+    metadata_reply(
+        &[
+            "index_id",
+            "index_name",
+            "index_type",
+            "is_unique",
+            "is_primary_key",
+            "is_unique_constraint",
+            "is_disabled",
+            "filter_definition",
+            "index_column_id",
+            "key_ordinal",
+            "is_descending_key",
+            "is_included_column",
+            "column_name",
+            "__total",
+        ],
+        json!([
+            [
+                1,
+                "PK_Items",
+                "CLUSTERED",
+                1,
+                1,
+                0,
+                0,
+                null,
+                1,
+                1,
+                0,
+                0,
+                "ID",
+                3
+            ],
+            [
+                2,
+                "IX_Name",
+                "NONCLUSTERED",
+                0,
+                0,
+                0,
+                0,
+                "[名称] IS NOT NULL",
+                1,
+                1,
+                1,
+                0,
+                "名称",
+                3
+            ],
+            [
+                2,
+                "IX_Name",
+                "NONCLUSTERED",
+                0,
+                0,
+                0,
+                0,
+                "[名称] IS NOT NULL",
+                2,
+                0,
+                0,
+                1,
+                "ID",
+                3
+            ]
+        ]),
+    )
+}
+fn metadata_empty_checks() -> Reply {
+    metadata_reply(
+        &[
+            "constraint_name",
+            "definition",
+            "is_disabled",
+            "is_not_trusted",
+            "__total",
+        ],
+        json!([["CK_ID", "([ID]>(0))", 0, 0, 1]]),
+    )
+}
+fn metadata_empty_fks() -> Reply {
+    metadata_reply(
+        &[
+            "constraint_name",
+            "constraint_column_id",
+            "column_name",
+            "ref_schema",
+            "ref_table",
+            "ref_column",
+            "on_delete",
+            "on_update",
+            "is_disabled",
+            "is_not_trusted",
+            "__total",
+        ],
+        json!([[
+            "FK_Parent",
+            1,
+            "ID",
+            "dbo",
+            "Parent",
+            "ID",
+            "CASCADE",
+            "NO_ACTION",
+            0,
+            0,
+            1
+        ]]),
+    )
+}
+
+#[tokio::test]
+async fn archery_mssql_schema_uses_shared_query_session_preserves_defaults_pk_unicode_and_namespace(
+) {
+    let mut replies = login();
+    replies.push(mssql_kind_reply());
+    replies.push(metadata_resolve());
+    replies.push(metadata_columns());
+    replies.push(metadata_indexes());
+    replies.push(metadata_empty_checks());
+    replies.push(metadata_empty_fks());
+    replies.push(metadata_resolve());
+    let server = Server::start(replies).await;
+    // 连接行数只有5；元数据有独立授权预算，不拿配置最小值截断结构。
+    let adapter = Archery::connect(&server.request()).await.unwrap();
+    let snapshot = adapter
+        .metadata("SalesDb", "[Sales].[Order.Items]")
+        .await
+        .unwrap();
+    assert_eq!(snapshot.schema, "Sales");
+    assert_eq!(snapshot.table, "Order.Items");
+    assert_eq!(snapshot.columns.len(), 2);
+    assert!(snapshot.columns[0].primary_key);
+    assert!(snapshot.columns[0].auto_increment);
+    assert_eq!(snapshot.columns[1].default.as_deref(), Some("(N'中文')"));
+    assert_eq!(snapshot.columns[1].data_type, "[nvarchar](40)");
+    assert!(snapshot.ddl.contains("CREATE TABLE [Sales].[Order.Items]"));
+    assert!(snapshot.ddl.contains("PRIMARY KEY CLUSTERED ([ID] ASC)"));
+    assert!(snapshot.ddl.contains("IDENTITY(1,1)"));
+    assert!(snapshot.ddl.contains("CREATE NONCLUSTERED INDEX [IX_Name]"));
+    assert!(snapshot
+        .ddl
+        .contains("([名称] DESC) INCLUDE ([ID]) WHERE [名称] IS NOT NULL"));
+    assert!(snapshot.ddl.contains("CONSTRAINT [CK_ID] CHECK ([ID]>(0))"));
+    assert!(snapshot.ddl.contains(
+        "FOREIGN KEY ([ID]) REFERENCES [dbo].[Parent] ([ID]) ON DELETE CASCADE ON UPDATE NO ACTION"
+    ));
+    assert!(snapshot
+        .ddl
+        .contains("CONSTRAINT [DF_Name] DEFAULT (N'中文')"));
+    assert!(snapshot.sections[0].sql.contains("N'MS_Description'"));
+    assert!(!snapshot.sections[0].columns.iter().any(|c| c == "__total"));
+    assert_eq!(snapshot.sections.len(), 4);
+    assert!(!snapshot.warnings.is_empty());
+    let schema = snapshot.table_schema().unwrap();
+    assert_eq!(schema.columns[1].length, Some(40));
+    assert_eq!(
+        schema.columns[1].comment.as_deref(),
+        Some("<script>alert(1)</script>")
+    );
+    assert!(schema.indexes[0].primary);
+    assert_eq!(schema.indexes[0].columns, ["ID"]);
+    assert_eq!(schema.indexes[1].columns, ["名称"]);
+    assert_eq!(schema.foreign_keys[0].ref_schema.as_deref(), Some("dbo"));
+    server.assert_count(9).await;
+}
+
+#[tokio::test]
+async fn archery_mssql_metadata_rejects_truncation_ambiguity_and_permission_without_fallback() {
+    for mode in ["truncated", "ambiguous", "denied", "changed"] {
+        let mut replies = login();
+        replies.push(mssql_kind_reply());
+        match mode {
+            "truncated" => replies.push(metadata_reply(
+                &["schema_name", "table_name", "object_id", "__total"],
+                json!([["dbo", "users", 1, 2]]),
+            )),
+            "ambiguous" => replies.push(metadata_reply(
+                &["schema_name", "table_name", "object_id", "__total"],
+                json!([["dbo", "users", 1, 2], ["other", "users", 2, 2]]),
+            )),
+            "denied" => replies.push(reply(
+                "POST /prefix/query/ ",
+                json!({"status":2,"msg":"secret-LDAP","data":{}}),
+            )),
+            _ => {
+                replies.push(metadata_resolve());
+                replies.push(metadata_columns());
+                replies.push(metadata_indexes());
+                replies.push(metadata_empty_checks());
+                replies.push(metadata_empty_fks());
+                replies.push(metadata_reply(
+                    &["schema_name", "table_name", "object_id", "__total"],
+                    json!([["Sales", "Order.Items", 43, 1]]),
+                ));
+            }
+        }
+        let expected = replies.len();
+        let server = Server::start(replies).await;
+        let adapter = Archery::connect(&server.request()).await.unwrap();
+        let error = adapter
+            .metadata(
+                "SalesDb",
+                if mode == "changed" {
+                    "[Sales].[Order.Items]"
+                } else {
+                    "users"
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("secret-LDAP"));
+        server.assert_count(expected).await;
+    }
+}
+
+#[tokio::test]
+async fn archery_mssql_table_list_is_schema_qualified_and_single_query_mode_is_explicit() {
+    let mut replies = login();
+    replies.push(mssql_kind_reply());
+    replies.push(metadata_reply(
+        &["schema_name", "table_name", "object_id", "__total"],
+        json!([["dbo", "users", 1, 2], ["other", "users", 2, 2]]),
+    ));
+    let server = Server::start(replies).await;
+    let adapter = Archery::connect(&server.request()).await.unwrap();
+    let plan = adapter
+        .plan_query_page("SELECT id FROM dbo.users", 200, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.mode, "single");
+    assert_eq!(
+        adapter.objects("SalesDb").await.unwrap(),
+        ["[dbo].[users]", "[other].[users]"]
+    );
+    server.assert_count(4).await;
+}
+
+#[tokio::test]
+async fn archery_mssql_max_normalizes_top_without_lowercasing_sql_literals() {
+    let mut replies = login();
+    replies.push(mssql_kind_reply());
+    let mut query = reply(
+        "POST /prefix/query/ ",
+        json!({"status":0,"data":{"column_list":["id"],"rows":[[1]]}}),
+    );
+    query.contains = vec![
+        "limit_num=0",
+        "sql_content=SELECT+TOP+2147483647",
+        "%27MixedCase%27",
+    ];
+    replies.push(query);
+    let server = Server::start(replies).await;
+    let mut request = server.request();
+    request.params = "instance_name=approved-instance;query_limit=max".into();
+    let adapter = Archery::connect(&request).await.unwrap();
+    adapter
+        .run(
+            "SalesDb",
+            "",
+            "SELECT [ID] FROM [Sales].[Users] WHERE [Name] = 'MixedCase'",
+        )
+        .await
+        .unwrap();
+    server.assert_count(4).await;
+}
+
+fn completion_reply(rows: Value) -> Reply {
+    metadata_reply(
+        &[
+            "schema_name",
+            "table_name",
+            "table_comment",
+            "column_id",
+            "column_name",
+            "type_schema",
+            "data_type",
+            "is_user_defined",
+            "max_length",
+            "numeric_precision",
+            "numeric_scale",
+            "comment",
+            "__total",
+        ],
+        rows,
+    )
+}
+
+#[tokio::test]
+async fn archery_completion_reads_columns_once_through_command_http_projection() {
+    let mut replies = login();
+    replies.push(reply(
+        "GET /prefix/instance/instance_resource/?",
+        json!({"status":0,"data":["SalesDb"]}),
+    ));
+    replies.push(mssql_kind_reply());
+    let mut response = completion_reply(json!([
+        [
+            "Sales",
+            "Order.Items",
+            "订单",
+            1,
+            "ID",
+            "sys",
+            "int",
+            0,
+            4,
+            10,
+            0,
+            "编号",
+            4
+        ],
+        [
+            "Sales",
+            "Order.Items",
+            "订单",
+            2,
+            "display.name",
+            "sys",
+            "nvarchar",
+            0,
+            80,
+            0,
+            0,
+            null,
+            4
+        ],
+        [
+            "audit",
+            "Order.Items",
+            null,
+            1,
+            "audit_id",
+            "sys",
+            "bigint",
+            0,
+            8,
+            19,
+            0,
+            null,
+            4
+        ],
+        [
+            "Odd.Schema",
+            "Ta]ble",
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            4
+        ]
+    ]));
+    response.contains.extend([
+        "db_name=SalesDb",
+        "limit_num=0",
+        "sql_content=SELECT+TOP+%282147483647%29",
+        "sys.columns",
+    ]);
+    replies.push(response);
+    let server = Server::start(replies).await;
+    let request = server.request();
+    let adapter = Archery::connect(&request).await.unwrap();
+    let http = crate::http_db::HttpDb::from_adapter(&request, Box::new(adapter))
+        .await
+        .unwrap();
+    let scoped = crate::db::Db::Http(http.with_namespace("SalesDb"));
+    let data = crate::commands::load_completion_data(&scoped, request.kind, "SalesDb")
+        .await
+        .unwrap();
+    assert_eq!(data["__schemas__"], json!(["Odd.Schema", "Sales", "audit"]));
+    assert_eq!(data["__meta__"]["dialect"], json!("mssql"));
+    assert_eq!(data["[Sales].[Order.Items]"], json!(["ID", "display.name"]));
+    assert_eq!(data["[audit].[Order.Items]"], json!(["audit_id"]));
+    assert_eq!(
+        data["__meta__"]["relations"]["[Sales].[Order.Items]"]["name_parts"],
+        json!(["Sales", "Order.Items"])
+    );
+    assert_eq!(
+        data["__meta__"]["relations"]["[Sales].[Order.Items]"]["comment"],
+        json!("订单")
+    );
+    assert_eq!(
+        data["__meta__"]["columns"]["[Sales].[Order.Items]"]["display.name"]["type"],
+        json!("[nvarchar](40)")
+    );
+    assert_eq!(
+        data["__meta__"]["columns"]["[Sales].[Order.Items]"]["ID"]["comment"],
+        json!("编号")
+    );
+    assert_eq!(
+        data["__meta__"]["relations"]["[Odd.Schema].[Ta]]ble]"]["columns_known"],
+        json!(false)
+    );
+    server.assert_count(5).await;
+}
+
+#[tokio::test]
+async fn archery_completion_rejects_denied_truncated_and_duplicate_metadata_without_fallback() {
+    for mode in ["denied", "truncated", "duplicate"] {
+        let mut replies = login();
+        replies.push(mssql_kind_reply());
+        replies.push(match mode {
+            "denied" => reply(
+                "POST /prefix/query/ ",
+                json!({"status":2,"msg":"secret-LDAP","data":{}}),
+            ),
+            "truncated" => completion_reply(json!([[
+                "dbo", "users", null, 1, "ID", "sys", "int", 0, 4, 10, 0, null, 2
+            ]])),
+            _ => completion_reply(json!([
+                ["dbo", "users", null, 1, "ID", "sys", "int", 0, 4, 10, 0, null, 2],
+                ["dbo", "users", null, 1, "ID", "sys", "int", 0, 4, 10, 0, null, 2]
+            ])),
+        });
+        let server = Server::start(replies).await;
+        let adapter = Archery::connect(&server.request()).await.unwrap();
+        let error = adapter
+            .archery_completion_data("SalesDb")
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("secret-LDAP"));
+        server.assert_count(4).await;
     }
 }

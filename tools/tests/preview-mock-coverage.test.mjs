@@ -92,6 +92,10 @@ test("通用预览不伪造原生recipe样本或授权指纹", () => {
   assert.throws(() => mock.preview_generated_recipe({ recipe: { total: 1000000 } }), /RECIPE_PREVIEW_NATIVE_REQUIRED/);
 });
 
+test("通用预览不伪造 Archery SQL Server 元数据和平台权限", () => {
+  assert.throws(() => previewMock().get_archery_table_metadata({ id: 'archery', schemaName: 'db', table: '[dbo].[users]' }), /ARCHERY_METADATA_NATIVE_REQUIRED/);
+});
+
 test("内存预算预估命令明确要求原生采样，不伪造可用内存或授权额度", () => {
   const mock = previewMock();
   assert.equal(typeof mock.preview_diff_memory, "function");

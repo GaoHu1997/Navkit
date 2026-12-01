@@ -451,6 +451,20 @@ pub async fn get_table_schema(
     }
 }
 
+/// Archery SQL Server 只读目录；不采样业务数据，不提供保存操作。
+#[tauri::command]
+pub async fn get_archery_table_metadata(
+    state: State<'_, AppState>, id: String, schema_name: String, table: String,
+) -> CmdResult<crate::archery::metadata::Snapshot> {
+    let _activity_guard = state.activity.enter()?;
+    if kind_of(&state, &id)?.id() != "archery" { return Err(AppError::coded("ARCHERY_CONFIG", "此命令仅用于 Archery 只读结构")); }
+    let db = scoped_db(&state, &id, &schema_name).await?;
+    if let db::Db::Http(http) = db.as_ref() {
+        if let Some(snapshot) = http.archery_table_metadata(&schema_name, &table).await.map_err(AppError::from)? { return Ok(snapshot) }
+    }
+    Err(AppError::coded("ARCHERY_SCHEMA_UNSUPPORTED", "Archery 元数据适配器不可用"))
+}
+
 /// 只读关系图目录：不复用完整编辑结构验证，不统计表行数。
 #[tauri::command]
 pub async fn get_diagram_metadata(
@@ -2839,7 +2853,7 @@ pub async fn completion_data(
     load_completion_data(db.as_ref(), kind, &schema_name).await
 }
 
-async fn load_completion_data(
+pub(crate) async fn load_completion_data(
     db: &db::Db,
     kind: DbKind,
     schema_name: &str,
@@ -2848,6 +2862,13 @@ async fn load_completion_data(
     crate::sql_history::scope(__sql_history_context, async {
     use futures::StreamExt;
 
+    if kind.id() == "archery" {
+        if let db::Db::Http(http) = db {
+            if let Some(data) = http.archery_completion_data(schema_name).await? {
+                return Ok(data);
+            }
+        }
+    }
     let tables = schema::list_tables(db, kind.clone(), schema_name).await?;
     // 保留 __tables__ 包含全部可查询对象的旧协议，另提供视图类型。
     let names: Vec<String> = tables.iter().map(|(name, _)| name.clone()).collect();

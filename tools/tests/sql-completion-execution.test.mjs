@@ -156,6 +156,58 @@ test('selection existence wins over trimming; reversed and empty selections are 
   assert.equal(sqlExecutionText(sql, 10, 12), '  ');
 });
 
+const archeryMetadata = {
+  __tables__: ['[Sales].[Order.Items]', '[dbo].[users]', '[audit].[users]', '[Odd.Schema].[Ta]]ble]'],
+  __views__: [], __schemas__: ['Sales', 'dbo', 'audit', 'Odd.Schema'],
+  '[Sales].[Order.Items]': ['ID', 'display.name', 'right]name', 'display name'],
+  '[dbo].[users]': ['user_id'], '[audit].[users]': ['audit_id'], '[Odd.Schema].[Ta]]ble]': ['odd_id'],
+  __meta__: { version: 3, schema: 'SalesDb', dialect: 'mssql', columns: {}, relations: {
+    '[Sales].[Order.Items]': { kind: 'table', comment: '订单', columns_known: true, name_parts: ['Sales', 'Order.Items'] },
+    '[dbo].[users]': { kind: 'table', columns_known: true, name_parts: ['dbo', 'users'] },
+    '[audit].[users]': { kind: 'table', columns_known: true, name_parts: ['audit', 'users'] },
+    '[Odd.Schema].[Ta]]ble]': { kind: 'table', columns_known: true, name_parts: ['Odd.Schema', 'Ta]ble'] },
+  } },
+};
+const archeryComplete = sql => complete(sql, archeryMetadata, 'SalesDb');
+function inserted(marked, label) {
+  const result = archeryComplete(marked);
+  const option = result?.options.find(option => option.label === label);
+  assert.ok(option, `${marked} 缺少 ${label}`);
+  const sql = marked.replace('|', '');
+  return sql.slice(0, result.from) + (option.apply ?? option.label) + sql.slice(result.to);
+}
+test('Archery SQL Server 表名前缀、schema 和特殊名称生成分段 SQL', () => {
+  assert.equal(inserted('SELECT * FROM Ord|', '[Sales].[Order.Items]'), 'SELECT * FROM [Sales].[Order.Items]');
+  assert.equal(inserted('SELECT * FROM Sales|', '[Sales].[Order.Items]'), 'SELECT * FROM [Sales].[Order.Items]');
+  assert.equal(inserted('SELECT * FROM [Sales].[Ord|]', 'Order.Items'), 'SELECT * FROM [Sales].[Order.Items]');
+  assert.equal(inserted('SELECT * FROM "Sales"."Ord|"', 'Order.Items'), 'SELECT * FROM "Sales"."Order.Items"');
+  assert.equal(inserted('SELECT * FROM [Odd.Schema].Ta|', 'Ta]ble'), 'SELECT * FROM [Odd.Schema].[Ta]]ble]');
+  assert.deepEqual(labels(archeryComplete('SELECT * FROM dbo.|')), ['users']);
+  assert.deepEqual(labels(archeryComplete('SELECT * FROM missing.|')), []);
+  const namespaces = archeryComplete('SELECT * FROM |').options.filter(option => option.type === 'namespace').map(option => option.label);
+  assert.deepEqual(plain(namespaces), archeryMetadata.__schemas__);
+  assert.ok(!namespaces.includes('SalesDb'));
+});
+test('Archery SQL Server 别名、限定字段和同名 schema 不混淆', () => {
+  assert.deepEqual(labels(archeryComplete('SELECT o.| FROM [Sales].[Order.Items] o')), archeryMetadata['[Sales].[Order.Items]']);
+  assert.deepEqual(labels(archeryComplete('SELECT [Sales].[Order.Items].| FROM [Sales].[Order.Items]')), archeryMetadata['[Sales].[Order.Items]']);
+  assert.deepEqual(labels(archeryComplete('SELECT u.| FROM dbo.users u JOIN audit.users a ON u.user_id = a.audit_id')), ['user_id']);
+  assert.deepEqual(labels(archeryComplete('SELECT a.| FROM dbo.users u JOIN audit.users a ON u.user_id = a.audit_id')), ['audit_id']);
+  assert.deepEqual(labels(archeryComplete('SELECT u.| FROM users u')), []);
+  assert.deepEqual(labels(archeryComplete('SELECT missing.users.| FROM missing.users')), []);
+  assert.deepEqual(labels(archeryComplete('SELECT [Odd.Schema].[Ta]]ble].| FROM [Odd.Schema].[Ta]]ble]')), ['odd_id']);
+  // v2 的带引用对象名也兼容，不强制同时升级协议。
+  const legacy = { ...archeryMetadata }; delete legacy.__meta__;
+  assert.deepEqual(labels(complete('SELECT o.| FROM [Sales].[Order.Items] o', legacy, 'SalesDb', '[')), archeryMetadata['[Sales].[Order.Items]']);
+});
+test('Archery SQL Server 含点字段作为单个标识符，引用符不重复闭合', () => {
+  assert.equal(inserted('SELECT o.disp| FROM [Sales].[Order.Items] o', 'display.name'), 'SELECT o.[display.name] FROM [Sales].[Order.Items] o');
+  assert.equal(inserted('SELECT o.[disp|] FROM [Sales].[Order.Items] o', 'display.name'), 'SELECT o.[display.name] FROM [Sales].[Order.Items] o');
+  assert.equal(inserted('SELECT o.[right|] FROM [Sales].[Order.Items] o', 'right]name'), 'SELECT o.[right]]name] FROM [Sales].[Order.Items] o');
+  assert.equal(inserted('SELECT o."disp|" FROM [Sales].[Order.Items] o', 'display.name'), 'SELECT o."display.name" FROM [Sales].[Order.Items] o');
+  assert.equal(inserted('SELECT o.disp| FROM [Sales].[Order.Items] o', 'display name'), 'SELECT o.[display name] FROM [Sales].[Order.Items] o');
+});
+
 function completeWith(marked, functions, keywords = ['SELECT', 'FROM', 'JOIN', 'WHERE']) {
   const cursor = marked.indexOf('|');
   assert.ok(cursor >= 0, 'completion fixture needs cursor');
@@ -1030,6 +1082,24 @@ function archeryPaginationHarness({ rows = 6, returned = 2, originalLimit = null
   };
   return h;
 }
+
+test('Archery max/single result executes original SQL once and paginates returned rows without rewriting or COUNT', async () => {
+  const h = archeryPaginationHarness();
+  h.api.planQueryPagination = async () => ({ mode: 'single', sql: null, reason: '平台授权上限' });
+  h.api.executeSql = async (id, sql, namespace) => {
+    h.calls.push(['execute', id, sql, namespace]);
+    return { sets: [{ columns: [{ name: 'id', data_type: 'BIGINT' }], rows: Array.from({ length: 450 }, (_, i) => [String(i)]), total: 450, affected: 0, message: '' }], messages: [], elapsed_ms: 1 };
+  };
+  await h.view.execute(h.sql, false);
+  assert.equal(h.calls.find(c => c[0] === 'execute')[2], h.sql);
+  assert.equal(h.view.serverPage, null);
+  await h.view.loadResultPage('next');
+  assert.equal(h.count('execute'), 1);
+  assert.equal(h.count('count-page'), 0);
+  assert.equal(h.count('plan-keyset'), 0);
+  assert.match(h.view.statusInfo().pageText, /450 行.*受平台限制/);
+  assert(!h.notices.some(([, message]) => message.includes('不支持服务器分页')));
+});
 
 test('Archery query paging uses scoped planned SQL, platform page cap and cached previous pages without COUNT/keyset/export', async () => {
   const h = archeryPaginationHarness();

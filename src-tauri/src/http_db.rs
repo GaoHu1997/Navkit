@@ -127,6 +127,8 @@ pub mod relational;
 
 #[async_trait]
 pub trait HttpAdapter: Send + Sync {
+    async fn archery_completion_data(&self, _database: &str) -> Result<Option<Value>> { Ok(None) }
+    async fn archery_table_metadata(&self, _database: &str, _table: &str) -> Result<Option<crate::archery::metadata::Snapshot>> { Ok(None) }
     /// 返回 None 时调用方沿用通用分页规划，不额外发起探测。
     async fn plan_query_page(&self, _sql: &str, _limit: u64, _offset: u64) -> Result<Option<HttpQueryPagePlan>> { Ok(None) }
 
@@ -2992,6 +2994,12 @@ impl HttpDb {
     /// 真实列元数据（若适配器提供）。
     pub(crate) async fn table_columns(&self, container: &str, object: &str) -> Result<Option<Vec<HttpColumn>>> {
         self.adapter.table_columns(container, object).await
+    }
+    pub(crate) async fn archery_table_metadata(&self, database: &str, table: &str) -> Result<Option<crate::archery::metadata::Snapshot>> {
+        self.adapter.archery_table_metadata(database, table).await
+    }
+    pub(crate) async fn archery_completion_data(&self, database: &str) -> Result<Option<Value>> {
+        self.adapter.archery_completion_data(database).await
     }
     /// Adapter-side C2 evidence; the caller still owns activity/read-only/plan admission.
     pub(crate) async fn relational_capabilities(&self) -> Result<relational::JdbcCapabilities> {

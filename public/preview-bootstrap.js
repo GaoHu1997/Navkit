@@ -404,6 +404,7 @@ try {
             return [];
           },
           get_table_schema: (args) => tableSchemaFixture(args && args.schemaName, args && args.table),
+          get_archery_table_metadata: () => { throw Object.assign(new Error("ARCHERY_METADATA_NATIVE_REQUIRED: SQL Server 平台结构需真实连接；通用预览不提供伪造结构"), { code: "ARCHERY_METADATA_NATIVE_REQUIRED" }); },
           // Browser-only metadata fixture; the desktop uses real database catalogs.
           get_diagram_metadata: (args) => {
             const schema = (args && args.schemaName) || "";

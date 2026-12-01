@@ -55,6 +55,7 @@ class Element {
   addEventListener(name, handler) { const handlers = this.listeners.get(name) ?? []; handlers.push(handler); this.listeners.set(name, handlers); }
   async emit(name, extra = {}) { for (const handler of this.listeners.get(name) ?? []) await handler({ target: this, preventDefault() {}, ...extra }); }
   focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
+  contains(element) { for (let node = element; node; node = node.parentNode) if (node === this) return true; return false; }
   checkValidity() { return this.type !== 'number' || Number.isFinite(Number(this.value)) && Number(this.value) >= Number(this.min ?? 0) && Number(this.value) <= Number(this.max ?? 65535); }
   getClientRects() { return this.hidden ? [] : [{}]; }
   matches(selector) {
@@ -80,6 +81,7 @@ function environment() {
   const document = { addEventListener() {}, removeEventListener() {}, activeElement: null, createElement: tag => { const element = new Element(tag); element.ownerDocument = document; return element; } };
   document.body = document.createElement('body');
   return vm.createContext({ document, console, TextEncoder, TextDecoder, setTimeout, clearTimeout, Error, Map, Set, Date, Math,
+    HTMLElement: Element, formatError: error => error instanceof Error ? error.message : String(error),
     window: { addEventListener() {}, removeEventListener() {}, innerWidth: 1600, innerHeight: 900 },
     svg: () => '', ICON_CROSS: {}, iconSvgByName: () => '', kindIcon: kind => kind, kindLabel: kind => kind === 'sqlite' ? 'SQLite' : 'MySQL',
     kindMeta: kind => ({ protocol: kind === 'sqlite' ? 'sqlite' : 'mysql', port: kind === 'sqlite' ? 0 : 3306 }),

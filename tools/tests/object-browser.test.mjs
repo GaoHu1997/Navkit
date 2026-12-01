@@ -153,6 +153,7 @@ function harness(apiPatch = {}) {
     return async (...args) => { calls.push([name, ...args]); if (name === 'listDatabases') return [['one', 'database'], ['two', 'database']]; if (name === 'listObjects') return []; if (name === 'executeSql') throw new Error('打开 SQL 不得执行'); return {}; };
   } });
   const env = vm.createContext({ exports: {}, ...helpers, ...transactionFixtureBindings, Dialog, DataGrid, SqlEditor, document, api, crypto: webcrypto, structuredClone, console, setTimeout: schedule, clearTimeout: unschedule, window,
+    openArcheryMetadataDialog: (...args) => { calls.push(['archeryMetadata', ...args.slice(0, 3)]); return {}; },
     DataTabView: class {}, StructureTabView: class {}, BackupTabView: class {}, UsersTabView: class {}, ModelTabView: class {}, ChartTabView: class {},
     iconSvgByName: () => '', svg: () => '', ICON_PAGE_FIRST: '', ICON_PAGE_PREV: '', ICON_PAGE_NEXT: '', ICON_PAGE_LAST: '', GRID_CONTEXT_MENU: [], renderCellPreview() {},
   });
@@ -258,9 +259,11 @@ test('未选择禁用行操作，工具栏按类别控制向导与只读能力',
 test('Archery 对象操作只读且不开放分页浏览和文件导出，查询对象仍可打开', async () => {
   const archery = cfg({ kind: 'archery', read_only: true });
   const tools = helpers.objectTools('table', { name: 'items', type: 'table' }, archery);
-  for (const id of ['object-new', 'object-open', 'object-design', 'object-delete', 'object-import', 'object-export']) {
+  for (const id of ['object-new', 'object-open', 'object-delete', 'object-import', 'object-export']) {
     assert.equal(tools.find(item => item.id === id)?.disabled, true, id);
   }
+  assert.equal(tools.find(item => item.id === 'object-design').disabled, false);
+  assert.equal(tools.find(item => item.id === 'object-design').label, '查看结构');
   assert.equal(helpers.objectTools('query', { name: 'saved', type: 'query' }, archery).find(item => item.id === 'object-open').disabled, false);
   const h = harness(); h.app.connections[0] = archery;
   const count = h.app.tabs.length;
@@ -272,6 +275,14 @@ test('Archery 对象操作只读且不开放分页浏览和文件导出，查询
   assert(h.notices.some(([, text]) => text.includes('不支持文件导出')));
   assert(h.notices.some(([, text]) => text.includes('不支持导入')));
   assert.equal(h.dialogs.length, 0); assert.equal(h.calls.length, 0);
+});
+
+test('Archery 查看结构进入独立只读窗口，保留连接数据库与带 schema 表名', async () => {
+  const h = harness(); h.app.connections[0] = cfg({ kind: 'archery', read_only: true });
+  const before = h.app.tabs.length;
+  await h.app.openStructureTab('own', 'SalesDb', '[Sales].[Order.Items]');
+  assert.equal(h.app.tabs.length, before);
+  assert.deepEqual(h.calls, [['archeryMetadata', 'own', 'SalesDb', '[Sales].[Order.Items]']]);
 });
 
 test('方言模板确实创建指定对象，标识符转义且不预先删除', () => {

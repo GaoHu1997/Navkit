@@ -15,7 +15,7 @@ export function objectProtocol(cfg?: ConnectionConfig): string {
 export function objectCapability(cfg: ConnectionConfig | undefined, type: string, action: "create" | "design" | "delete" | "update"): string | null {
   if (type === "query") return null;
   if (!cfg) return "连接不存在";
-  if (cfg.kind === "archery") return "Archery 本期仅支持查询窗口，不支持对象设计或修改";
+  if (cfg.kind === "archery") return action === "design" && type === "table" ? null : "Archery 不支持对象设计或修改；仅表结构可只读查看";
   if (!["table", "view", "function", "procedure"].includes(type)) return "当前对象类型尚未接入受控结构修改";
   const protocol = objectProtocol(cfg);
   if (action !== "design" && cfg.read_only) return "此连接只读，不能修改数据库对象";
@@ -76,7 +76,7 @@ export function objectTools(category: ObjectType, selected: BrowserObject | null
   tools.push(make("object-open", type === "function" || type === "procedure" ? "打开定义" : `打开${label}`, "open_table", selection || (cfg?.kind === "archery" && type !== "query" ? "Archery 不支持分页表浏览，请选择数据库后新建查询" : ["function", "procedure"].includes(type) ? objectCapability(cfg, type, "design") : null)));
   if (category === "query") {
     tools.push(make("object-rename", "重命名", "design_table", selection));
-  } else tools.push(make("object-design", `设计${label}`, "design_table", selection || objectCapability(cfg, type, "design")));
+  } else tools.push(make("object-design", cfg?.kind === "archery" && type === "table" ? "查看结构" : `设计${label}`, "design_table", selection || objectCapability(cfg, type, "design")));
   tools.push(make("object-delete", `删除${label}`, "delete_table", selection || objectCapability(cfg, type, "delete")));
   if (category === "table" || category === "folder") tools.push(make("object-import", "导入", "import_wizard", selection || (type !== "table" ? "只有表支持导入" : cfg?.read_only ? "此连接只读" : null)));
   if (["table", "view", "folder"].includes(category)) tools.push(make("object-export", "导出", "export_wizard", cfg?.kind === "archery" ? "Archery 本期不支持文件导出，请在平台按导出权限处理" : !["table", "view"].includes(type) ? "请选择表或视图" : null));

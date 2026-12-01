@@ -222,6 +222,7 @@ pub fn run() {
             object_commands::preview_routine_replacement,
             object_commands::execute_routine_replacement,
             commands::get_table_schema,
+            commands::get_archery_table_metadata,
             commands::get_diagram_metadata,
             commands::apply_table_design,
             table_workflows::read_table_design_snapshot,

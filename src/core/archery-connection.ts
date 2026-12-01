@@ -3,6 +3,15 @@ export interface ArcheryConnectionParams {
   queryLimit: string;
 }
 
+export interface ArcheryTableMetadata {
+  database: string;
+  schema: string;
+  table: string;
+  sections: { title: string; sql: string; columns: string[]; rows: (string | null)[][] }[];
+  ddl: string;
+  warnings: string[];
+}
+
 export interface ArcheryParamDecodeResult extends ArcheryConnectionParams {
   warning: string | null;
 }
@@ -77,7 +86,7 @@ export function decodeArcheryParams(raw: string): ArcheryParamDecodeResult {
 export function encodeArcheryParams(params: ArcheryConnectionParams): string {
   return JSON.stringify({
     instance_name: params.instanceName.trim(),
-    query_limit: Number(params.queryLimit),
+    query_limit: params.queryLimit.trim().toLowerCase() === "max" ? "max" : Number(params.queryLimit),
   });
 }
 
@@ -122,10 +131,11 @@ export function validateArcheryConnection(fields: ArcheryConnectionFields): Arch
   if (new TextEncoder().encode(fields.instanceName.trim()).length > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(fields.instanceName)) {
     return { field: "instanceName", message: "实例名称不能含控制字符，且 UTF-8 编码不能超过 256 字节。" };
   }
-  if (!/^\d+$/.test(fields.queryLimit.trim())) return { field: "queryLimit", message: "查询行数必须是 1–10000 之间的整数。" };
+  if (fields.queryLimit.trim().toLowerCase() === "max") return null;
+  if (!/^\d+$/.test(fields.queryLimit.trim())) return { field: "queryLimit", message: "查询行数必须是 1–10000 之间的整数，或 max（平台授权上限）。" };
   const limit = Number(fields.queryLimit);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10000) {
-    return { field: "queryLimit", message: "查询行数必须是 1–10000 之间的整数。" };
+    return { field: "queryLimit", message: "查询行数必须是 1–10000 之间的整数，或 max（平台授权上限）。" };
   }
   return null;
 }

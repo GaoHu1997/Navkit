@@ -1,0 +1,14 @@
+.archery-metadata { min-height: 0; overflow: auto; }
+.archery-metadata p { overflow-wrap: anywhere; }
+.archery-metadata h3 { font-size: 13px; margin: 16px 0 8px; }
+.archery-metadata-note { color: var(--text-secondary); }
+.archery-metadata-scroll { overflow: auto; max-height: 280px; border: 1px solid var(--border); }
+.archery-metadata table { border-collapse: collapse; white-space: nowrap; font-size: 12px; width: 100%; }
+.archery-metadata caption { text-align: left; padding: 6px 8px; }
+.archery-metadata th, .archery-metadata td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; font-variant-numeric: tabular-nums; }
+.archery-metadata th { background: var(--bg-subtle); }
+.archery-metadata details { margin: 8px 0; }
+.archery-metadata pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.archery-metadata textarea { display: block; width: 100%; resize: vertical; font-family: var(--font-mono); }
+.archery-metadata label { display: block; margin-top: 16px; }
+.dialog:has(.archery-metadata) .dialog-title-close { background: none; border: none; }

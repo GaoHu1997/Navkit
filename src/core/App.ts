@@ -28,6 +28,7 @@ import { hasSavedQueryScope, savedQueriesFor, queryFavorite, savedQueryConflict 
 import { objectTools, objectGrid, objectLabel, objectProtocol, objectCapability, newObjectSql, dropObjectSql, type BrowserObject } from "./objectBrowser";
 import { formatSql } from "./sqlFormat";
 import { openObjectAction } from "../dialogs/ObjectActionDialog";
+import { openArcheryMetadataDialog } from "../dialogs/ArcheryMetadataDialog";
 import { openObjectMutationDialog } from "../dialogs/ObjectMutationDialog";
 import { openHistoryLogDialog } from "../dialogs/HistoryLogDialog";
 import { openServerMonitorDialog } from "../dialogs/ServerMonitorDialog";
@@ -2744,6 +2745,10 @@ export class App {
   ): Promise<void> {
     const cfg = this.connections.find((c) => c.id === connId);
     if (!cfg) return;
+    if (cfg.kind === "archery") {
+      openArcheryMetadataDialog(connId, schema, table, () => this.connectionById(connId) === cfg);
+      return;
+    }
     const existing = this.tabs.find(
       (t) =>
         t.kind === "structure" &&
@@ -10561,6 +10566,7 @@ class QueryTabView extends TabView {
             serverPageSize = plan.limit;
           }
         }
+        else if (plan.mode === "single") { /* 平台授权结果执行一次，界面使用本地分页。 */ }
         else if (plan.mode === "unsupported") fallbackReason = `不支持服务器分页，按原 SQL 执行：${plan.reason ?? "未提供原因"}`;
         else throw new Error("分页规划没有有效回执，没有发送 SQL");
       }

@@ -22,12 +22,10 @@ fn failure(code: &str, message: &str) -> anyhow::Error {
 }
 
 /// 有限语法门禁，不证明任意数据库 SELECT 无副作用；权限、审计及脱敏仍由 Archery 管理。
-/// 本期只接受一个 SELECT，支持字面 LIMIT/OFFSET，不提供子查询、WITH 或集合运算。
+/// 接受单条 SELECT、字面 LIMIT/OFFSET 或 SQL Server TOP；不提供子查询、WITH 或集合运算。
 pub(crate) fn validate_sql(sql: &str) -> Result<()> {
     use sqlparser::{
-        ast::Statement,
         dialect::GenericDialect,
-        parser::Parser,
         tokenizer::{Token, Tokenizer, Whitespace},
     };
     if sql.len() > MAX_SQL_BYTES {
@@ -92,14 +90,7 @@ pub(crate) fn validate_sql(sql: &str) -> Result<()> {
             _ => {}
         }
     }
-    let statements = Parser::parse_sql(&dialect, sql)
-        .map_err(|_| sql_denied("SQL 必须完整解析为受支持的单条 SELECT"))?;
-    let [Statement::Query(query)] = statements.as_slice() else {
-        return Err(sql_denied(
-            "仅支持单条 SELECT；写入、DDL、CALL/DO 和多语句均被拒绝",
-        ));
-    };
-    validate_query(query)
+    validate_query(&*pagination::parse(sql)?)
 }
 
 fn sql_denied(reason: &str) -> anyhow::Error {
@@ -111,7 +102,7 @@ fn sql_denied(reason: &str) -> anyhow::Error {
 
 fn safe_ident(ident: &sqlparser::ast::Ident) -> bool {
     !ident.value.is_empty()
-        && matches!(ident.quote_style, None | Some('"' | '`'))
+        && matches!(ident.quote_style, None | Some('"' | '`' | '['))
         && !ident
             .value
             .chars()
@@ -163,7 +154,6 @@ fn validate_query(query: &sqlparser::ast::Query) -> Result<()> {
     }
     if !select.optimizer_hints.is_empty()
         || select.select_modifiers.is_some()
-        || select.top.is_some()
         || select.exclude.is_some()
         || select.into.is_some()
         || !select.lateral_views.is_empty()
@@ -181,6 +171,16 @@ fn validate_query(query: &sqlparser::ast::Query) -> Result<()> {
         return Err(sql_denied(
             "不支持 SELECT INTO、提示、窗口或其它 SELECT 扩展子句",
         ));
+    }
+    if let Some(top) = &select.top {
+        if top.percent || top.with_ties || pagination::top_bound(query)?.is_none() {
+            return Err(sql_denied(
+                "TOP 仅支持非负整数字面值，不支持 PERCENT/WITH TIES",
+            ));
+        }
+        if query.limit_clause.is_some() {
+            return Err(sql_denied("TOP 不能与 LIMIT/OFFSET 混用"));
+        }
     }
     for item in &select.projection {
         match item {
@@ -292,7 +292,11 @@ fn validate_expr(expr: &sqlparser::ast::Expr, depth: usize) -> Result<()> {
         Expr::Value(value)
             if matches!(
                 &value.value,
-                V::Number(_, false) | V::SingleQuotedString(_) | V::Boolean(_) | V::Null
+                V::Number(_, false)
+                    | V::SingleQuotedString(_)
+                    | V::NationalStringLiteral(_)
+                    | V::Boolean(_)
+                    | V::Null
             ) =>
         {
             Ok(())
@@ -470,13 +474,13 @@ pub(crate) struct Archery {
     base: Url,
     instance: String,
     default_database: String,
-    limit: u64,
+    limit: Option<u64>,
     session: Mutex<Session>,
-    pagination_kind: Mutex<Option<bool>>,
+    instance_kind: Mutex<Option<String>>,
 }
 
 impl Archery {
-    fn options(req: &ConnectionRequest) -> Result<(Url, String, u64)> {
+    fn options(req: &ConnectionRequest) -> Result<(Url, String, Option<u64>)> {
         if !req.file.is_empty() {
             return Err(failure("ARCHERY_CONFIG", "Archery 不接受数据库文件路径"));
         }
@@ -520,7 +524,7 @@ impl Archery {
         let params = crate::tls_options::params::parse(&req.params)
             .map_err(|_| failure("ARCHERY_CONFIG", "Archery 附加参数格式无效"))?;
         let mut instance = None;
-        let mut limit = 1000;
+        let mut limit = Some(1000);
         let mut seen = std::collections::HashSet::new();
         for (key, value) in params {
             if !seen.insert(key.clone()) {
@@ -535,13 +539,22 @@ impl Archery {
                     instance = Some(value)
                 }
                 "query_limit" => {
-                    limit = value
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|n| (1..=10000).contains(n))
-                        .ok_or_else(|| {
-                            failure("ARCHERY_CONFIG", "query_limit 必须在 1 到 10000 之间")
-                        })?
+                    limit = if value.trim().eq_ignore_ascii_case("max") {
+                        None
+                    } else {
+                        Some(
+                            value
+                                .parse::<u64>()
+                                .ok()
+                                .filter(|n| (1..=10000).contains(n))
+                                .ok_or_else(|| {
+                                    failure(
+                                        "ARCHERY_CONFIG",
+                                        "query_limit 必须在 1 到 10000 之间，或 max",
+                                    )
+                                })?,
+                        )
+                    }
                 }
                 _ => {
                     return Err(failure(
@@ -586,7 +599,7 @@ impl Archery {
             default_database: req.database.clone(),
             limit,
             session: Mutex::new(Session::default()),
-            pagination_kind: Mutex::new(None),
+            instance_kind: Mutex::new(None),
         };
         adapter.login(&req.user, &req.password).await?;
         Ok(adapter)
@@ -874,6 +887,32 @@ impl Archery {
             })
             .collect()
     }
+
+    async fn instance_type(&self) -> Result<String> {
+        if !self.session.lock().await.authenticated {
+            return Err(failure(
+                "ARCHERY_SESSION_EXPIRED",
+                "Archery 会话失效，请重新连接；请求未发送",
+            ));
+        }
+        let mut cached = self.instance_kind.lock().await;
+        if let Some(kind) = cached.as_ref() {
+            return Ok(kind.clone());
+        }
+        let kind = match self.get("group/user_all_instances/", &[]).await {
+            Ok(value) => pagination::instance_type(&value, &self.instance),
+            Err(error)
+                if error
+                    .downcast_ref::<crate::error::AppError>()
+                    .is_some_and(|e| e.code == "ARCHERY_PERMISSION_DENIED") =>
+            {
+                String::new()
+            }
+            Err(error) => return Err(error),
+        };
+        *cached = Some(kind.clone());
+        Ok(kind)
+    }
 }
 
 #[async_trait]
@@ -885,7 +924,6 @@ impl HttpAdapter for Archery {
         offset: u64,
     ) -> Result<Option<crate::http_db::HttpQueryPagePlan>> {
         validate_sql(sql)?;
-        let mut cached = self.pagination_kind.lock().await;
         // 即使类型已缓存，会话失效仍须报错，不能静默回退或重新登录。
         if !self.session.lock().await.authenticated {
             return Err(failure(
@@ -893,31 +931,39 @@ impl HttpAdapter for Archery {
                 "Archery 会话失效，请重新连接；请求未发送",
             ));
         }
-        let supported = match *cached {
-            Some(supported) => supported,
-            None => {
-                let value = self.get("group/user_all_instances/", &[]).await;
-                let supported = match value {
-                    Ok(value) => pagination::supports_instance(&value, &self.instance),
-                    Err(error)
-                        if error
-                            .downcast_ref::<crate::error::AppError>()
-                            .is_some_and(|e| e.code == "ARCHERY_PERMISSION_DENIED") =>
-                    {
-                        false
-                    }
-                    Err(error) => return Err(error),
-                };
-                *cached = Some(supported);
-                supported
-            }
-        };
-        if !supported {
+        let kind = self.instance_type().await?;
+        if self.limit.is_none() || pagination::top_bound(&*pagination::parse(sql)?)?.is_some() {
+            return Ok(Some(crate::http_db::HttpQueryPagePlan {
+                mode: "single".into(),
+                sql: None,
+                reason: Some("按平台授权获取一次结果，在已返回结果内分页".into()),
+                limit: None,
+                empty: false,
+            }));
+        }
+        if kind == "mssql" {
+            return Ok(Some(crate::http_db::HttpQueryPagePlan {
+                mode: "single".into(),
+                sql: None,
+                reason: Some("SQL Server 按原 SQL 获取平台授权结果并本地分页".into()),
+                limit: None,
+                empty: false,
+            }));
+        }
+        if !matches!(
+            kind.as_str(),
+            "mysql" | "pgsql" | "postgresql" | "clickhouse"
+        ) {
             return Ok(Some(crate::http_db::HttpQueryPagePlan::unsupported(
                 "无法唯一确认实例为 MySQL、PostgreSQL 或 ClickHouse；回退单次有限查询",
             )));
         }
-        Ok(Some(pagination::plan(sql, limit, offset, self.limit)?))
+        Ok(Some(pagination::plan(
+            sql,
+            limit,
+            offset,
+            self.limit.unwrap(),
+        )?))
     }
 
     async fn shutdown(&self) {
@@ -942,20 +988,45 @@ impl HttpAdapter for Archery {
     }
 
     async fn objects(&self, container: &str) -> Result<Vec<String>> {
+        if self.instance_type().await? == "mssql" {
+            return self.mssql_objects(container).await;
+        }
         self.resources(container, "table").await
     }
 
     async fn table_columns(
         &self,
-        _: &str,
-        _: &str,
+        database: &str,
+        table: &str,
     ) -> Result<Option<Vec<crate::http_db::HttpColumn>>> {
-        // v1.11.3 resource_type=column 只有列名；不能伪造类型、可空性或主键信息。
-        // Err 阻断 HttpDb 的 None -> rows 样本回退，结构查看不会暗中查询数据。
-        Err(failure(
-            "ARCHERY_SCHEMA_UNSUPPORTED",
-            "Archery v1.11.3 资源接口仅提供列名；本期不支持真实结构元数据或采样回退",
+        Ok(Some(
+            self.metadata(database, table)
+                .await?
+                .columns
+                .into_iter()
+                .map(|column| crate::http_db::HttpColumn {
+                    name: column.name,
+                    data_type: column.data_type,
+                    nullable: column.nullable,
+                    primary_key: column.primary_key,
+                })
+                .collect(),
         ))
+    }
+
+    async fn archery_table_metadata(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Option<metadata::Snapshot>> {
+        self.metadata(database, table).await.map(Some)
+    }
+
+    async fn archery_completion_data(&self, database: &str) -> Result<Option<Value>> {
+        if self.instance_type().await? == "mssql" {
+            return self.mssql_completion(database).await.map(Some);
+        }
+        Ok(None)
     }
 
     async fn rows(&self, _: &str, _: &str, _: u64, _: u64) -> Result<HttpRows> {
@@ -982,10 +1053,58 @@ impl HttpAdapter for Archery {
         } else {
             container
         };
-        let query = pagination::parse(sql)?;
+        let mut query = pagination::parse(sql)?;
         let (user_limit, _) = pagination::bounds(&query)?;
-        let effective_limit = user_limit.unwrap_or(self.limit).min(self.limit);
-        let limit = effective_limit.to_string();
+        let user_limit = user_limit.or(pagination::top_bound(&query)?);
+        let effective_limit = match (user_limit, self.limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // max 始终传 0 让平台按权限计算；SQL 自己的 LIMIT/TOP 另行校验。
+        let limit = if self.limit.is_none() {
+            0
+        } else {
+            effective_limit.unwrap_or(0)
+        }
+        .to_string();
+        let cached_kind = self.instance_kind.lock().await.clone();
+        let kind = if self.limit.is_none() {
+            self.instance_type().await?
+        } else {
+            cached_kind.unwrap_or_default()
+        };
+        if kind == "mssql" {
+            if query.limit_clause.is_some() {
+                return Err(sql_denied("SQL Server 请使用 TOP，不能使用 LIMIT/OFFSET"));
+            }
+            if let sqlparser::ast::SetExpr::Select(select) = query.body.as_mut() {
+                if select.top.is_none() {
+                    select.top = Some(sqlparser::ast::Top {
+                        with_ties: false,
+                        percent: false,
+                        quantity: Some(sqlparser::ast::TopQuantity::Constant(
+                            effective_limit.unwrap_or(i32::MAX as u64),
+                        )),
+                    });
+                }
+            }
+            return self
+                .query_rows(database, &query.to_string(), &limit, effective_limit)
+                .await;
+        }
+        self.query_rows(database, sql, &limit, effective_limit)
+            .await
+    }
+}
+
+impl Archery {
+    async fn query_rows(
+        &self,
+        database: &str,
+        sql: &str,
+        limit: &str,
+        response_limit: Option<u64>,
+    ) -> Result<HttpRows> {
         let value = self
             .post(
                 "query/",
@@ -995,7 +1114,7 @@ impl HttpAdapter for Archery {
                     ("schema_name", ""),
                     ("tb_name", ""),
                     ("sql_content", sql),
-                    ("limit_num", &limit),
+                    ("limit_num", limit),
                 ],
             )
             .await?;
@@ -1024,7 +1143,7 @@ impl HttpAdapter for Archery {
             .get("rows")
             .and_then(Value::as_array)
             .ok_or_else(|| failure("ARCHERY_RESPONSE", "Archery 查询响应缺少 rows"))?;
-        if raw_rows.len() as u64 > effective_limit {
+        if response_limit.is_some_and(|limit| raw_rows.len() as u64 > limit) {
             return Err(failure(
                 "ARCHERY_RESPONSE_LIMIT",
                 "Archery 返回行数超过请求上限，已拒绝响应；不会重查",
@@ -1060,3 +1179,6 @@ mod tests;
 
 #[path = "archery_pagination.rs"]
 mod pagination;
+
+#[path = "archery_metadata.rs"]
+pub(crate) mod metadata;

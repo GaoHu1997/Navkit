@@ -41,6 +41,7 @@ class Element {
   addEventListener(name, handler) { const list = this.listeners.get(name) ?? []; list.push(handler); this.listeners.set(name, list); }
   async emit(name, extra = {}) { for (const handler of this.listeners.get(name) ?? []) await handler({ target: this, preventDefault() {}, ...extra }); }
   focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
+  contains(element) { for (let node = element; node; node = node.parentNode) if (node === this) return true; return false; }
   checkValidity() { return this.type !== 'number' || Number.isFinite(Number(this.value)) && Number(this.value) >= Number(this.min ?? 0) && Number(this.value) <= Number(this.max ?? 65535); }
   getClientRects() { for (let node = this; node; node = node.parentNode) if (node.hidden) return []; return [{}]; }
   matches(selector) {
@@ -66,6 +67,8 @@ function environment() {
   const ipc = [], exported = { exports: {} };
   const context = vm.createContext({
     module: exported, exports: exported.exports, document, console, TextEncoder, TextDecoder, setTimeout, clearTimeout, URL,
+    HTMLElement: Element,
+    formatError: (error) => error instanceof Error ? error.message : String(error),
     window: { __TAURI_INTERNALS__: {}, addEventListener() {}, removeEventListener() {}, innerWidth: 1600, innerHeight: 900 },
     require(name) {
       if (name === '@tauri-apps/api/core') return { invoke: async (command, args) => { ipc.push({ command, args }); return []; } };

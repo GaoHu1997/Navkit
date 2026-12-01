@@ -16,6 +16,8 @@ export interface SqlCompletionRelationMeta {
   comment: string | null;
   /** 列读取是否成功；失败时保留表候选但不显示字段。 */
   columns_known: boolean;
+  /** 原始标识符分段；名称中的点号属于该段本身。 */
+  name_parts?: string[];
 }
 
 /** 补全附带的字段元数据。 */
@@ -28,6 +30,8 @@ export interface SqlCompletionColumnMeta {
 export interface SqlCompletionMeta {
   version: number;
   schema: string;
+  /** 隧道连接的真实 SQL 方言，与连接协议名称不同。 */
+  dialect?: string;
   relations: Record<string, SqlCompletionRelationMeta>;
   columns: Record<string, Record<string, SqlCompletionColumnMeta>>;
 }
@@ -110,13 +114,29 @@ function joinNote(parts: (string | undefined)[]): string | undefined {
 function metadataNames(data: SqlCompletionData): string[] {
   return [...new Set([...(data.__tables__ ?? []), ...(data.__views__ ?? []), ...Object.keys(data).filter(k => !k.startsWith("__"))])];
 }
-function resolveOwner(parts: string[], names: string[], schema: string): string | undefined {
-  const key = normal(parts.join("."));
-  const exact = names.find(name => normal(name) === key);
+function relationParts(name: string, data: SqlCompletionData): string[] {
+  const explicit = data.__meta__?.relations?.[name]?.name_parts;
+  if (explicit?.length && explicit.every(part => typeof part === "string" && part.length)) return explicit;
+  // 兼容旧协议的带引用分段名称，不把 [Order.Items] 中的点拆开。
+  const parsed = tokens(name);
+  if (parsed.length && parsed.length % 2 === 1 && parsed.every((token, index) =>
+    index % 2 ? token.value === "." : token.kind === "identifier" && (!token.quote || token.closed))) {
+    return parsed.filter((_, index) => index % 2 === 0).map(token => token.value);
+  }
+  return [name];
+}
+function sameParts(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((part, index) => normal(part) === normal(right[index]));
+}
+function resolveOwner(parts: string[], names: string[], schema: string, data: SqlCompletionData): string | undefined {
+  const exact = names.find(name => sameParts(relationParts(name, data), parts));
   if (exact) return exact;
-  if (parts.length > 1 && schema && normal(parts.slice(0, -1).join(".")) !== normal(schema)) return undefined;
-  const last = normal(parts[parts.length - 1] ?? "");
-  const matches = names.filter(name => normal(lastItem(name.split(".")) ?? name) === last);
+  // 只有旧协议的单段表名能用当前模式限定；显式其它 schema 不能退化成同名表。
+  if (parts.length > 1) {
+    if (parts.length !== 2 || normal(parts[0]) !== normal(schema)) return undefined;
+    return names.find(name => sameParts(relationParts(name, data), [parts[1]]));
+  }
+  const matches = names.filter(name => normal(lastItem(relationParts(name, data)) ?? "") === normal(parts[0] ?? ""));
   return matches.length === 1 ? matches[0] : undefined;
 }
 function quoteIdentifier(name: string, quote: string): string {
@@ -130,6 +150,7 @@ export function sqlExecutionText(sql: string, from: number, to: number): string 
 }
 
 export function analyzeSqlCompletion(sql: string, cursor: number, data: SqlCompletionData, keywords: readonly string[] = [], functions: readonly string[] = [], schema = "", quote = '"'): SqlCompletionAnalysis | null {
+  if (data.__meta__?.dialect === "mssql") quote = "[";
   const all = tokens(sql);
   if (all.some(t => t.kind === "ignored" && t.from < cursor && cursor <= t.to && !/\n$/.test(sql.slice(t.from, cursor)))) return null;
   // Whole statement (including FROM after a SELECT-list cursor), never aliases from earlier statements.
@@ -189,11 +210,10 @@ export function analyzeSqlCompletion(sql: string, cursor: number, data: SqlCompl
     if (sameScope[j]?.kind !== "identifier") continue;
     parts.push(sameScope[j++].value);
     while (sameScope[j]?.value === "." && sameScope[j + 1]?.kind === "identifier") { parts.push(sameScope[j + 1].value); j += 2; }
-    const owner = resolveOwner(parts, names, schema);
+    const owner = resolveOwner(parts, names, schema, data);
     if (!owner) continue;
     referenced.add(owner);
-    aliases.set(normal(parts.join(".")), owner);
-    aliases.set(normal(lastItem(parts)!), owner);
+    if (resolveOwner([lastItem(parts)!], names, schema, data) === owner) aliases.set(normal(lastItem(parts)!), owner);
     if (isKeyword(sameScope[j], "AS")) j++;
     const alias = sameScope[j];
     if (alias?.kind === "identifier" && (alias.quote || !reserved.has(alias.value.toUpperCase()))) aliases.set(normal(alias.value), owner);
@@ -239,17 +259,18 @@ export function analyzeSqlCompletion(sql: string, cursor: number, data: SqlCompl
 
   const options: SqlCompletionItem[] = [];
   const seen = new Set<string>();
-  const add = (label: string, type: string, detail?: string, boost = 0, identifier = true) => {
-    if (!normal(label).startsWith(normal(prefix))) return;
+  const add = (label: string, type: string, detail?: string, boost = 0, identifier = true, parts = [label], search = [label]) => {
+    if (!search.some(value => normal(value).startsWith(normal(prefix)))) return;
     const key = normal(label);
     if (seen.has(key)) return;
     seen.add(key);
     let apply: string | undefined;
     if (identifier) {
       if (tail?.quote) {
-        const close = tail.quote === "[" ? "]" : tail.quote;
-        apply = label.replaceAll(close, close + close) + close;
-      } else if (!/^[\p{L}_][\p{L}\p{N}_$]*$/u.test(label) || reserved.has(label.toUpperCase())) apply = label.split(".").map(p => quoteIdentifier(p, quote)).join(".");
+        apply = parts.map(part => quoteIdentifier(part, tail.quote!)).join(".").slice(1);
+      } else if (data.__meta__?.dialect === "mssql" || parts.length > 1 || !/^[\p{L}_][\p{L}\p{N}_$]*$/u.test(label) || reserved.has(label.toUpperCase()) || parts[0] !== label) {
+        apply = parts.map(part => quoteIdentifier(part, quote)).join(".");
+      }
     }
     options.push({ label, type, detail, boost, ...(apply === undefined ? {} : { apply }) });
   };
@@ -262,10 +283,14 @@ export function analyzeSqlCompletion(sql: string, cursor: number, data: SqlCompl
     // 没有 __meta__ 的旧数据退回归属表名；有元数据但缺该列时宁可不显示。
     return data.__meta__ ? undefined : owner;
   };
-  const addTables = (qualified = false) => {
+  const addTables = (qualifier: string[] = []) => {
     for (const name of names) {
-      const label = qualified && name.includes(".") ? lastItem(name.split("."))! : name;
-      add(label, "class", relationDetail(name), 10);
+      const full = relationParts(name, data);
+      if (qualifier.length && !sameParts(full.slice(0, -1), qualifier) &&
+        !(full.length === 1 && sameParts(qualifier, [schema]))) continue;
+      const parts = qualifier.length ? [lastItem(full)!] : full;
+      const label = qualifier.length ? lastItem(full)! : name;
+      add(label, "class", relationDetail(name), 10, true, parts, [label, parts.join("."), lastItem(parts)!]);
     }
   };
   const addColumns = (owner: string, boost: number) => {
@@ -304,16 +329,12 @@ export function analyzeSqlCompletion(sql: string, cursor: number, data: SqlCompl
   const caseNext = caseStage === "case" ? ["WHEN"] : caseStage === "when" ? ["THEN"] : caseStage === "then" ? ["ELSE", "END"] : caseStage === "else" ? ["END"] : [];
   if (caseNext.length && !tableContext) addWords(caseNext, endsExpression || caseStage === "case" ? 40 : 10);
   if (qualifier.length) {
-    const key = normal(qualifier.join("."));
-    const owner = aliases.get(key) ?? resolveOwner(qualifier, names, schema);
+    const owner = (qualifier.length === 1 ? aliases.get(normal(qualifier[0])) : undefined) ?? resolveOwner(qualifier, names, schema, data);
     if (!tableContext && owner) addColumns(owner, 20);
-    else if (normal(schema) === key || (data.__schemas__ ?? []).some(s => normal(s) === key)) addTables(true);
-    else if (tableContext) for (const name of names) {
-      if (normal(name).startsWith(key + ".")) add(name.slice(qualifier.join(".").length + 1), "class", relationDetail(name), 10);
-    }
+    else addTables(qualifier);
   } else if (tableContext) {
     addTables();
-    for (const s of new Set([...(data.__schemas__ ?? []), ...(schema ? [schema] : [])])) add(s, "namespace", "命名空间", 5);
+    for (const s of new Set(data.__schemas__ ?? (schema ? [schema] : []))) add(s, "namespace", "命名空间", 5);
   } else if (!clause) {
     // 语句开头：只给能开启一条语句的关键字。
     addWords(["SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "CREATE", "ALTER", "DROP", "TRUNCATE", "EXPLAIN", "BEGIN", "COMMIT", "ROLLBACK", "PRAGMA", "VACUUM", "ANALYZE"], 30);

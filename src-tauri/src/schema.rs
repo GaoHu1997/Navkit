@@ -1336,6 +1336,12 @@ pub async fn table_ddl(
 ) -> Result<String> {
     let __sql_history_context = crate::sql_history::db_context(db);
     crate::sql_history::scope(__sql_history_context, async {
+    if kind.id() == "archery" {
+        if let Db::Http(http) = db {
+            if let Some(snapshot) = http.archery_table_metadata(schema, table).await? { return Ok(snapshot.ddl); }
+        }
+        return Err(anyhow!("Archery 只读结构适配器不可用"));
+    }
     match db {
         Db::Mysql(pool) => {
             let full = crate::db::qualified(&kind, schema, table);
@@ -2074,6 +2080,10 @@ async fn http_table_schema(
     schema: &str,
     table: &str,
 ) -> Result<TableSchema> {
+    if kind.id() == "archery" {
+        if let Some(snapshot) = h.archery_table_metadata(schema, table).await? { return snapshot.table_schema(); }
+        return Err(anyhow!("Archery 只读结构适配器不可用"));
+    }
     let mut out = TableSchema {
         table: table.to_string(),
         database: schema.to_string(),

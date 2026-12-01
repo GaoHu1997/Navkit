@@ -288,7 +288,21 @@ test('invalid Archery fields block both test/save and expose status-linked focus
   assert.equal(await page.evaluate(() => calls.length), 0);
   await page.getByRole('tab', { name: '高级', exact: true }).click();
   const help = await page.getByRole('tabpanel').filter({ visible: true }).innerText();
-  assert.match(help, /权限.*审计脱敏.*服务端/);
-  assert.match(help, /每次请求（含每页）上限.*LIMIT\/OFFSET.*查询窗口翻页，总数未知/);
+  assert.match(help, /max.*平台授权上限.*本地分页/);
+  assert.match(help, /SQL Server.*TOP.*表结构只读查看/);
   assert.match(help, /表数据浏览、写入、事务和文件导出不支持/);
+}));
+
+test('Archery max tests, saves and refills as a canonical string with keyboard accessible input', () => withPage(async page => {
+  await page.evaluate(() => { dialog.close(); openForm(null, 'archery'); });
+  await fillArchery(page);
+  const limit = page.getByLabel('查询行数', { exact: true });
+  await limit.fill('MAX'); await testButton(page).click();
+  assert.equal(JSON.parse(await page.evaluate(() => calls[0][0].params)).query_limit, 'max');
+  await page.evaluate(() => pending[0].resolve({ ok: true }));
+  await page.waitForFunction(() => !document.querySelector('.dialog').hasAttribute('aria-busy'));
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  assert.equal(JSON.parse(await page.evaluate(() => saves[0].config.params)).query_limit, 'max');
+  await page.evaluate(() => openForm({ ...saved, kind: 'archery', host: 'https://archery.example.com', user: 'u', params: '{"instance_name":"i","query_limit":"max"}' }));
+  assert.equal(await page.getByLabel('查询行数', { exact: true }).inputValue(), 'max');
 }));

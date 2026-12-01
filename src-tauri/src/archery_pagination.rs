@@ -6,8 +6,9 @@ use serde_json::Value;
 use sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
 
 pub(super) fn parse(sql: &str) -> Result<Box<Query>> {
-    let mut statements =
-        Parser::parse_sql(&GenericDialect {}, sql).map_err(|_| sql_denied("分页 SQL 解析失败"))?;
+    let mut statements = Parser::parse_sql(&GenericDialect {}, sql)
+        .or_else(|_| Parser::parse_sql(&sqlparser::dialect::MsSqlDialect {}, sql))
+        .map_err(|_| sql_denied("SQL 解析失败"))?;
     if statements.len() != 1 {
         return Err(sql_denied("仅允许单条 SELECT"));
     }
@@ -53,26 +54,37 @@ pub(super) fn bounds(query: &Query) -> Result<(Option<u64>, u64)> {
     }
 }
 
-pub(super) fn supports_instance(value: &Value, instance: &str) -> bool {
+pub(super) fn top_bound(query: &Query) -> Result<Option<u64>> {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Ok(None);
+    };
+    match select.top.as_ref().and_then(|top| top.quantity.as_ref()) {
+        None => Ok(None),
+        Some(TopQuantity::Constant(n)) => Ok(Some(*n)),
+        Some(TopQuantity::Expr(expr)) => integer(expr).map(Some),
+    }
+}
+
+pub(super) fn instance_type(value: &Value, instance: &str) -> String {
     if value.get("status").and_then(Value::as_i64) != Some(0) {
-        return false;
+        return String::new();
     }
     let Some(data) = value.get("data").and_then(Value::as_array) else {
-        return false;
+        return String::new();
     };
     let mut matching = data
         .iter()
         .filter(|item| item.get("instance_name").and_then(Value::as_str) == Some(instance));
     let Some(item) = matching.next() else {
-        return false;
+        return String::new();
     };
     if matching.next().is_some() {
-        return false;
+        return String::new();
     }
-    matches!(
-        item.get("db_type").and_then(Value::as_str),
-        Some("mysql" | "pgsql" | "postgresql" | "clickhouse")
-    )
+    item.get("db_type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
 }
 
 pub(super) fn plan(

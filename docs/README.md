@@ -4,9 +4,9 @@
 
 | 目录 | 放什么 | 当前状态 |
 |---|---|---|
-| [`completed/`](completed/) | **只有结果**：[产品状态](completed/PRODUCT-STATE.md)，含能力矩阵、实现归档、验收状态 | 最后核对 2026-12-01：PL-29 / STORY-ARCHERY-001 Archery LDAP 平台登录、有限 SELECT 及 SQL 分页已开发；CR-ARCHERY-001 修复原分页限制，真实部署/LDAP/证书/权限/分页仍为 ⏳。已随 v1.0.5 推送并发布（Release Build 构建多平台产物）；本机便携目录仍为分页前 v1.0.4 二进制 |
+| [`completed/`](completed/) | **只有结果**：[产品状态](completed/PRODUCT-STATE.md)，含能力矩阵、实现归档、验收状态 | 最后核对 2026-12-01：CR-ARCHERY-002 / STORY-ARCHERY-002/003 支持 max 与首期 SQL Server 只读结构、本地分页；BUG-ARCHERY-COMP-001 修复表/字段/schema补全，现场待验 ⏳；当前纳入 v1.0.6 发布验证；v1.0.5 构建失败、未发布，见结果文档纠正记录 |
 | [`active/`](active/) | 当前轮次：进行中的过程文档与证据日志 | 进行中条目见 [active 索引](active/README.md)；更新弹窗已归档 |
-| [`planned/`](planned/) | 尚未开工的计划，含范围、非目标、进入条件 | 当前无待开工计划，仅留候选备忘 |
+| [`planned/`](planned/) | 尚未开工的计划，含范围、非目标、进入条件 | 当前无待确认的 Archery 计划；max / SQL Server 结构开发结论已归档到产品状态 |
 | [`design/`](design/) | 常驻设计输入：[设计规范 DESIGN.md](design/DESIGN.md)（唯一权威）、UI 原型与设计资产索引 | 被 `src/` 源码注释按路径引用，**不搬动** |
 
 ## 从哪开始
@@ -34,5 +34,5 @@ cargo check --manifest-path src-tauri/Cargo.toml --lib --offline
 ## 目录内约定
 
 - `active/` 需要时再建 `evidence/`，存放被过程文档按行号引用的跑批日志，只增不改。
-- 任务书命名沿用 `PL` 编号（已使用至 PL-29），已取消的 PL-24 / PL-26 / PL-28 保留编号不复用。
+- 任务书命名沿用 `PL` 编号（已使用至 PL-31），已取消的 PL-24 / PL-26 / PL-28 保留编号不复用。
 - 文档里的代码引用统一写成 `../../src-tauri/...` 或 `../../src/...`（从 `active/` 出发的仓库根相对路径）。

@@ -62,3 +62,13 @@ test('validation points at URL, LDAP account and instance before row limit', () 
   assert.equal(validateArcheryConnection({ ...valid, instanceName: '实'.repeat(86) }).field, 'instanceName');
   assert.equal(validateArcheryConnection({ ...valid, instanceName: 'unsafe\nname' }).field, 'instanceName');
 });
+
+test('max is a distinct saved mode and round-trips without becoming zero, null or NaN', () => {
+  for (const queryLimit of ['max', 'MAX', ' max ']) {
+    assert.equal(validateArcheryConnection({ ...valid, queryLimit }), null);
+    const encoded = encodeArcheryParams({ ...valid, queryLimit });
+    assert.deepEqual(JSON.parse(encoded), { instance_name: 'actual-instance', query_limit: 'max' });
+    assert.equal(decodeArcheryParams(encoded).queryLimit, 'max');
+  }
+  assert.equal(decodeArcheryParams('instance_name=i;query_limit=max').queryLimit, 'max');
+});
