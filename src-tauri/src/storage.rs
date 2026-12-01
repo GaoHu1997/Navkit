@@ -592,6 +592,9 @@ impl Store {
                 connection_state.load_error = Some("连接配置文件不可读，已拒绝同步或覆盖".into())
             }
         }
+        for cfg in &mut connection_state.file.connections {
+            if cfg.kind.id() == "archery" { cfg.read_only = true; }
+        }
         let favorites = match fs::read(root.join("favorites.json")) {
             Ok(bytes) => match serde_json::from_slice::<FavoritesFile>(&bytes) {
                 Ok(file) => {
@@ -770,8 +773,14 @@ impl Store {
         &self,
         state: &mut ConnectionsState,
         path: &Path,
-        next: ConnectionsFile,
+        mut next: ConnectionsFile,
     ) -> Result<(), String> {
+        for cfg in &mut next.connections {
+            if cfg.kind.id() == "archery" {
+                cfg.read_only = true;
+                crate::archery::Archery::validate_config(cfg).map_err(|e| e.to_string())?;
+            }
+        }
         let revision = state
             .revision
             .checked_add(1)

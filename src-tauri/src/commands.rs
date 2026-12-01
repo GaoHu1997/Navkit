@@ -598,7 +598,9 @@ pub(crate) async fn execute_registered_sql_service(
     let history_context=crate::sql_history::Context { connection_id:cfg.id.clone(),connection_name:cfg.name.clone(),kind:cfg.kind.0.clone(),database:cfg.database.clone(),namespace:request.namespace.clone(),path:Some(state.store.data_root().join("logs/sql_log.jsonl")),origin:request.origin.clone().unwrap_or_else(||"tool".into()),operation_id:Some(request.execution_id.clone()) };
     let outcome = crate::sql_history::scope(history_context,async {
         if entry.stopping() { return Ok((Err(AppError::coded("EXECUTION_CANCELLED_BEFORE_SEND", "停止发生在发送前，没有执行 SQL")), true)); }
-        if cfg.read_only {
+        if cfg.kind.id() == "archery" {
+            crate::archery::validate_sql(&request.sql)?;
+        } else if cfg.read_only {
             let verified_tunnel_profile = db::runtime::prepare_at(&cfg, state.store.data_root())?.http.is_some();
             if !verified_tunnel_profile {
                 if !cfg.kind.is_sqlite() || cfg.params.starts_with(crate::driver_manager::PARAMS_PREFIX) { return Err(AppError::coded("READ_ONLY_UNPROVEN", "当前驱动无法证明只读任意 SQL 安全；请使用结构化浏览")); }
@@ -673,7 +675,11 @@ pub(crate) async fn execute_registered_sql_service(
                 if !working_entry.start() {
                     return (Err(AppError::coded("EXECUTION_CANCELLED_BEFORE_SEND", "发送前已停止，没有执行 SQL")), true);
                 }
-                let result = db::execute(&registry, &key, &sql, kind).await.map_err(|e| AppError::coded("EXECUTION_EFFECTS_UNKNOWN", format!("适配器没有可验证的取消/写入回执：{e:#}")));
+                let archery = kind.id() == "archery";
+                let result = db::execute(&registry, &key, &sql, kind).await.map_err(|e| {
+                    if archery { AppError::from(e) }
+                    else { AppError::coded("EXECUTION_EFFECTS_UNKNOWN", format!("适配器没有可验证的取消/写入回执：{e:#}")) }
+                });
                 working_entry.stopping();
                 working_entry.work_settled();
                 (result, false)
@@ -690,29 +696,33 @@ pub async fn execute_sql_v2(window: tauri::WebviewWindow, state: State<'_, AppSt
     execute_sql_service(&state, request, window.label()).await
 }
 
-/// 查询页服务器分页规划：只生成当前页 SQL，不执行、不发 SQL。
+/// 查询页服务器分页规划：不执行 SQL；平台连接可读取实例类型元数据。
 ///
 /// `mode=page` 时前端用返回的 SQL 走既有执行路径显示当前页；
 /// `mode=unsupported` 时前端回退到原有“执行一次 + 完整缓存”路径，并展示 `reason`。
-#[derive(serde::Serialize)]
-pub struct QueryPagePlanView {
-    pub mode: String,
-    pub sql: Option<String>,
-    pub reason: Option<String>,
-}
+pub type QueryPagePlanView = crate::http_db::HttpQueryPagePlan;
 
 #[tauri::command]
-pub fn plan_query_pagination(
+pub async fn plan_query_pagination(
     state: State<'_, AppState>, connection_id: String, sql: String, limit: u64, offset: u64,
+    namespace: Option<String>,
 ) -> CmdResult<QueryPagePlanView> {
     let cfg = saved_config(&state, &connection_id)?;
+    if cfg.kind.id() == "archery" {
+        crate::archery::validate_sql(&sql)?;
+        let db = scoped_db(&state, &connection_id, namespace.as_deref().unwrap_or("")).await?;
+        if let db::Db::Http(http) = db.as_ref() {
+            if let Some(plan) = http.plan_query_page(&sql, limit, offset).await? {
+                return Ok(plan);
+            }
+        }
+        return Ok(QueryPagePlanView::unsupported("Archery 分页适配器不可用"));
+    }
     Ok(match crate::query_pagination::plan_query_page(&cfg.kind, &sql, limit, offset) {
         crate::query_pagination::PagePlan::Page(page_sql) => QueryPagePlanView {
-            mode: "page".into(), sql: Some(page_sql), reason: None,
+            mode: "page".into(), sql: Some(page_sql), reason: None, limit: None, empty: false,
         },
-        crate::query_pagination::PagePlan::Unsupported(reason) => QueryPagePlanView {
-            mode: "unsupported".into(), sql: None, reason: Some(reason.to_string()),
-        },
+        crate::query_pagination::PagePlan::Unsupported(reason) => QueryPagePlanView::unsupported(reason),
     })
 }
 
@@ -944,6 +954,7 @@ pub(crate) async fn export_query_requery_service(
     state: &AppState, opts: ExportOptions, sql: &str, owner_id: &str, namespace: &str, principal: &str,
 ) -> CmdResult<u64> {
     let cfg = saved_config(state, &opts.connection_id)?;
+    require_export_capability(&cfg.kind)?;
     crate::transfer::validate_export(&opts)?;
     {
         let lease = state.manual_transactions.lease(&cfg.id).await;
@@ -1551,6 +1562,14 @@ pub async fn run_import(
     }
 }
 
+/// Archery 查询结果不代表全量，也不授予独立导出权限。
+fn require_export_capability(kind: &DbKind) -> CmdResult<()> {
+    if kind.id() == "archery" {
+        return Err(AppError::coded("ARCHERY_EXPORT_UNSUPPORTED", "Archery 连接本期仅查询，不支持文件导出；请在 Archery 平台按其导出权限处理"));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn run_export(
     state: State<'_, AppState>,
@@ -1560,6 +1579,7 @@ pub async fn run_export(
     crate::transfer::validate_export(&opts)?;
     let id = opts.connection_id.clone();
     let kind = kind_of(&state, &id)?;
+    require_export_capability(&kind)?;
     let db = scoped_db(&state, &id, &opts.schema).await?;
     protect_export_path(&state, &opts.file, db.as_ref()).await?;
     // 与交互导出同一条流式管线：游标读取 + 有界写入 + 原子发布，避免整表物化。
@@ -1578,6 +1598,7 @@ pub async fn export_query_result(
 ) -> CmdResult<u64> {
     let _activity_guard = state.activity.enter()?;
     let kind = kind_of(&state, &opts.connection_id)?;
+    require_export_capability(&kind)?;
     crate::transfer::validate_export(&opts)?;
     crate::transfer::validate_names(&names)?;
     if rows.iter().any(|r| r.len() != names.len()) { return Err(AppError::new("结果列数与数据行不一致")); }
@@ -1662,6 +1683,7 @@ pub(crate) async fn export_query_spooled_service(
     let kind = state.store.connections().into_iter().find(|c| c.id == opts.connection_id)
         .map(|c| c.kind)
         .ok_or_else(|| AppError::coded("CONNECTION_NOT_FOUND", "连接不存在"))?;
+    require_export_capability(&kind)?;
     crate::transfer::validate_export(&opts)?;
     let spool = crate::query_spool::authorize(spool_id, &opts.connection_id, owner_id, namespace, principal)?;
     let set = spool.set(index)?;
@@ -1716,6 +1738,7 @@ pub async fn run_export_task(
     let _activity_guard = state.activity.enter()?;
     let o = &opts.options;
     let kind = kind_of(&state, &o.connection_id)?;
+    require_export_capability(&kind)?;
     let conn = scoped_db(&state, &o.connection_id, &o.schema).await?;
     protect_export_path(&state, &o.file, conn.as_ref()).await?;
     crate::transfer::run_export_task(conn.as_ref(), &kind, &opts).await.map_err(AppError::from)
@@ -3543,6 +3566,19 @@ mod command_tests {
             for namespace in &spaces { crate::sql_history::query(&format!("DROP DATABASE {}", db::quote_ident(&cfg.kind, namespace))).execute(admin).await.unwrap(); }
             let pools = state.registry.write().drain().map(|(_, conn)| conn).collect::<Vec<_>>();
             for conn in pools { if let db::Db::Mysql(pool) = conn.as_ref() { pool.close().await; } }
+        }
+    }
+}
+
+#[cfg(test)]
+mod archery_export_tests {
+    use super::*;
+
+    #[test]
+    fn archery_all_file_export_channels_share_one_denial() {
+        assert_eq!(require_export_capability(&DbKind::of("archery")).unwrap_err().code, "ARCHERY_EXPORT_UNSUPPORTED");
+        for kind in ["mysql", "postgresql", "sqlite", "elasticsearch"] {
+            assert!(require_export_capability(&DbKind::of(kind)).is_ok());
         }
     }
 }

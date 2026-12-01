@@ -7,6 +7,7 @@ import { checkbox, Dialog, field, numberInput, passwordInput, textInput } from "
 import type { RuntimeProfileBindings, RuntimeProfileSubmission } from "../core/runtime-profile";
 import { iconSvgByName } from "../ui/icons";
 import { createRuntimeProfileEditor } from "../ui/RuntimeProfileEditor";
+import { decodeArcheryParams, encodeArcheryParams, validateArcheryConnection } from "../core/archery-connection";
 
 export function newConnectionId(): string {
   return `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -56,21 +57,25 @@ export function openConnectionDialog(
   const editing = Boolean(existing?.id);
   let closed = false;
   const kind = selectedDriver ? "odbc" : existing?.kind ?? defaultKind;
+  const archery = kind === "archery";
   const meta = kindMeta(kind);
   let driver = selectedDriver;
   const savedParams = parseDriverParams(existing?.params ?? "");
-  const driverId = selectedDriver?.id ?? savedParams?.driver_id;
+  const archeryParams = archery ? decodeArcheryParams(existing?.params ?? "") : null;
+  const driverId = archery ? undefined : selectedDriver?.id ?? savedParams?.driver_id;
   const fileKind = ["sqlite", "access", "duckdb"].includes(kind);
   const isOdbc = meta?.protocol === "odbc" || kind === "odbc";
   const defaultUser = ["bigquery", "spanner", "salesforce"].includes(kind) ? "token" : kind === "h2" ? "sa" : meta?.protocol === "postgres" ? "postgres" : meta?.protocol === "mysql" ? "root" : "";
   const name = textInput(existing?.name ?? driver?.name ?? kindLabel(kind), 280);
   name.required = true; name.autocomplete = "off";
-  const host = textInput(existing?.host ?? (kind === "bigquery" ? "bigquery.googleapis.com" : kind === "spanner" ? "spanner.googleapis.com" : kind === "salesforce" ? "" : "localhost"), 280);
+  const host = textInput(existing?.host ?? (archery ? "" : kind === "bigquery" ? "bigquery.googleapis.com" : kind === "spanner" ? "spanner.googleapis.com" : kind === "salesforce" ? "" : "localhost"), 280);
   if (kind === "salesforce") host.placeholder = "your-org.my.salesforce.com";
-  const port = numberInput(existing?.port ?? meta?.port ?? 0, 100); port.min = "0"; port.max = "65535";
+  if (archery) host.placeholder = "https://archery.example.com[/prefix/]";
+  const port = numberInput(archery ? 443 : existing?.port ?? meta?.port ?? 0, 100); port.min = "0"; port.max = "65535";
   const user = textInput(existing?.user ?? defaultUser, 280); user.autocomplete = "username";
   const password = passwordInput("", 280); password.autocomplete = "new-password";
   password.placeholder = existing?.password ? "已保存密码；留空保持不变" : ["bigquery", "spanner", "salesforce"].includes(kind) ? "预生成 OAuth 访问令牌" : "输入连接密码";
+  if (archery && !existing?.password) password.placeholder = "输入 Archery LDAP 密码";
   let passwordChanged = false;
   password.addEventListener("input", () => { passwordChanged = true; });
   const savePassword = checkbox("保存密码（加密保存在本地）", existing ? Boolean(existing.password) : true);
@@ -88,6 +93,13 @@ export function openConnectionDialog(
   password.addEventListener("input", updateEmptyPassword);
   const database = textInput(existing?.database ?? "", 280);
   database.placeholder = kind === "bigquery" ? "project 或 project/dataset" : kind === "spanner" ? "project/instance/database" : kind === "salesforce" ? "API 版本（默认 v59.0）" : kind === "hbase" ? "namespace（默认 default）" : kind === "odbc" && !driverId ? "ODBC DSN 名称" : "数据库名称";
+  const archeryInstance = textInput(archeryParams?.instanceName ?? "", 280);
+  archeryInstance.placeholder = "Archery 中配置的实例名称";
+  archeryInstance.required = archery;
+  const archeryQueryLimit = numberInput(1000, 280);
+  archeryQueryLimit.value = archeryParams?.queryLimit ?? "1000";
+  archeryQueryLimit.min = "1"; archeryQueryLimit.max = "10000"; archeryQueryLimit.step = "1";
+  archeryQueryLimit.required = archery;
   const file = textInput(existing?.file ?? "", 280); file.placeholder = kind === "h2" ? "可选：文件库路径；留空使用内存库或 jdbc_url" : "数据库文件绝对路径";
   // 已保存的托管驱动版本选择（@navkit-driver-version: 前缀）：版本回填下拉，附加参数回填文本框。
   const savedVersion = parseVersionSelection(existing?.params ?? "");
@@ -95,25 +107,32 @@ export function openConnectionDialog(
   params.style.cssText = "width:100%;resize:vertical";
   params.value = driverId ? savedParams?.template ?? "" : savedVersion ? savedVersion.extra : existing?.params ?? "";
   params.placeholder = driverId ? "留空使用驱动默认模板" : isOdbc ? "DRIVER={驱动名称};SERVER=...;UID=...（密码填常规页）" : "例如 sslmode=require";
+  if (archery) { host.required = true; user.required = true; }
   const status = document.createElement("div"); status.id = newConnectionId(); status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
-  for (const control of [name, host, port, user, password, emptyPasswordCheckbox, file, params]) control.setAttribute("aria-describedby", status.id);
+  for (const control of [name, host, port, user, password, emptyPasswordCheckbox, file, params, archeryInstance, archeryQueryLimit]) control.setAttribute("aria-describedby", status.id);
   status.style.cssText = "min-height:24px;padding-top:10px";
   const summary = document.createElement("div");
   summary.style.cssText = "display:flex;align-items:center;gap:12px;padding:4px 0 16px;border-bottom:1px solid var(--line);margin-bottom:16px";
   const icon = document.createElement("span"); icon.setAttribute("aria-hidden", "true"); icon.innerHTML = iconSvgByName(kindIcon(kind));
   const description = document.createElement("div");
   const updateSummary = () => {
-    description.textContent = driver ? `${driver.name} · ${driver.protocol === "jdbc" ? "自定义 JDBC 驱动" : "自定义 ODBC 驱动"}` : driverId ? "正在读取自定义驱动…" : `${kindLabel(kind)} · ${meta?.protocol.toUpperCase() ?? "ODBC"}`;
+    description.textContent = archery ? "Archery · HTTP · 只读查询" : driver ? `${driver.name} · ${driver.protocol === "jdbc" ? "自定义 JDBC 驱动" : "自定义 ODBC 驱动"}` : driverId ? "正在读取自定义驱动…" : `${kindLabel(kind)} · ${meta?.protocol.toUpperCase() ?? "ODBC"}`;
     params.placeholder = driver?.template ?? params.placeholder;
   };
   updateSummary(); summary.append(icon, description);
   const general = document.createElement("div"); general.append(summary, connectionField("连接名称:", name));
   if (!fileKind) {
-    general.append(connectionField("主机 / 地址:", host), connectionField("端口:", port), connectionField(kind === "dynamodb" ? "Access Key ID:" : "用户名:", user), connectionField(kind === "dynamodb" ? "Secret Access Key:" : ["bigquery", "spanner", "salesforce"].includes(kind) ? "OAuth 访问令牌:" : "密码:", password));
+    general.append(connectionField(archery ? "平台地址:" : "主机 / 地址:", host));
+    if (!archery) general.append(connectionField("端口:", port));
+    general.append(connectionField(kind === "dynamodb" ? "Access Key ID:" : archery ? "LDAP 账号:" : "用户名:", user), connectionField(kind === "dynamodb" ? "Secret Access Key:" : archery ? "LDAP 密码:" : ["bigquery", "spanner", "salesforce"].includes(kind) ? "OAuth 访问令牌:" : "密码:", password));
     general.append(field("", savePassword));
     if (confirmEmptyPassword) general.append(field("", emptyPassword));
-    // One input, one panel owner. Never move the database input between tabs.
-    general.append(connectionField(kind === "bigquery" ? "项目 / 数据集:" : kind === "spanner" ? "项目 / 实例 / 库:" : kind === "salesforce" ? "REST API 版本:" : kind === "hbase" ? "Namespace:" : kind === "odbc" && !driverId ? "数据库 / DSN:" : "数据库:", database));
+    if (archery) {
+      general.append(connectionField("实例名称:", archeryInstance), connectionField("默认库:", database), connectionField("查询行数:", archeryQueryLimit));
+    } else {
+      // One input, one panel owner. Never move the database input between tabs.
+      general.append(connectionField(kind === "bigquery" ? "项目 / 数据集:" : kind === "spanner" ? "项目 / 实例 / 库:" : kind === "salesforce" ? "REST API 版本:" : kind === "hbase" ? "Namespace:" : kind === "odbc" && !driverId ? "数据库 / DSN:" : "数据库:", database));
+    }
   }
   if (fileKind || driverId || kind === "h2") {
     const pathControl = document.createElement("div"); pathControl.style.cssText = "display:flex;gap:8px;align-items:center";
@@ -137,6 +156,11 @@ export function openConnectionDialog(
       ? "自定义 JDBC 驱动通过本地 .jar 与 Java 11+ 连接。留空沿用驱动 URL 模板；可用 {{host}}、{{port}}、{{database}}、{{file}}、{{user}}、{{password}}。不要在模板里保存明文密码。"
       : "自定义驱动通过原生 ODBC 连接。留空沿用驱动模板；可用 {{host}}、{{port}}、{{database}}、{{file}}、{{user}}、{{password}}、{{driver}}、{{dsn}}。替换值自动转义，不要额外添加花括号。"
     : isOdbc ? "可填写完整 ODBC 连接串；不要在连接串保存明文 PWD/Password，密码应填写在常规页并加密保存。留空时数据库字段作为 DSN。" : "填写数据库适配器支持的附加参数。未实现的 SSL / SSH / HTTP 通道不在此展示。");
+  if (archery) {
+    hintLine.textContent = "ⓘ Archery 只读查询限制";
+    hintDetail.open = true;
+    hintText("实例名称须填写 Archery 实际名称；当前不会自动列出实例。只允许受限 SELECT，查询权限、审计脱敏以 Archery 服务端策略为准。查询行数为每次请求（含每页）上限，平台可进一步限制；支持手写 LIMIT/OFFSET，确认实例为 MySQL、PostgreSQL 或 ClickHouse 后可在查询窗口翻页，总数未知。建议使用稳定 ORDER BY；各页不是一致性快照。会话过期后需重新连接。表数据浏览、写入、事务和文件导出不支持。真实 LDAP / Archery 服务端仍待验收。");
+  }
   if (meta?.protocol === "native") {
     hintText(`${meta.note} 附加参数支持 JSON 对象或 key=value;key=value；凭据请填常规页，不要放在未加密参数中。`);
     params.placeholder = kind === "h2" ? '{"jdbc_url":"jdbc:h2:mem:navkit"}' : kind === "dynamodb" ? '{"region":"us-east-1"}' : '{"ssl":false}';
@@ -162,15 +186,16 @@ export function openConnectionDialog(
     params.placeholder = "普通 noSasl 留空；其它认证使用自定义 JDBC";
   }
   hint.id = newConnectionId();
-  if (["bigquery", "spanner", "salesforce", "hbase", "argodb"].includes(kind) && !driverId) {
-    for (const control of [host, user, password, database]) control.setAttribute("aria-describedby", `${status.id} ${hint.id}`);
+  if (["bigquery", "spanner", "salesforce", "hbase", "argodb", "archery"].includes(kind) && !driverId) {
+    for (const control of [host, user, password, database, ...(archery ? [archeryInstance, archeryQueryLimit] : [])]) control.setAttribute("aria-describedby", `${status.id} ${hint.id}`);
   }
   params.setAttribute("aria-describedby", `${status.id} ${hint.id}`);
   // 托管驱动版本选择（官方驱动多版本；仅在目录中有该数据源版本时显示）。
   const versionSelect = document.createElement("select"); versionSelect.setAttribute("aria-label", "数据库驱动版本");
   const versionField = connectionField("数据库驱动版本:", versionSelect);
   versionField.style.display = "none";
-  advanced.append(hint, versionField, connectionField(driverId ? "连接串模板:" : "附加参数:", params));
+  if (archery) advanced.append(hint);
+  else advanced.append(hint, versionField, connectionField(driverId ? "连接串模板:" : "附加参数:", params));
   const option = (label: string, value: string): HTMLOptionElement => { const item = document.createElement("option"); item.textContent = label; item.value = value; return item; };
   const populateVersions = (rows: { kind: string; version: string; status: string; can_download: boolean }[]) => {
     if (driverId) return;
@@ -184,9 +209,11 @@ export function openConnectionDialog(
     if (savedVersion?.kind === kind) versionSelect.value = savedVersion.version;
     versionField.style.display = "";
   };
-  const cachedStatuses = currentDriverStatuses();
-  if (cachedStatuses) populateVersions(cachedStatuses);
-  else void ensureDriverStatuses().then(populateVersions).catch(() => undefined);
+  if (!archery) {
+    const cachedStatuses = currentDriverStatuses();
+    if (cachedStatuses) populateVersions(cachedStatuses);
+    else void ensureDriverStatuses().then(populateVersions).catch(() => undefined);
+  }
   // 本机 TLS/SSH/HTTP 配置独立加密保存。旧参数不在打开表单时重写或迁移。
   const tlsCapable = !driverId && (meta?.protocol === "mysql" || meta?.protocol === "postgres");
   const httpCapable = !driverId && kind === "h2";
@@ -199,24 +226,33 @@ export function openConnectionDialog(
     rawParameters: () => params.value,
     pickFile: async () => { const path = await openFile({ multiple: false, directory: false, title: "选择证书或私钥文件" }); return typeof path === "string" ? path : null; },
   }) : null;
+  const archeryFields = () => ({ host: host.value, user: user.value, instanceName: archeryInstance.value, queryLimit: archeryQueryLimit.value });
   const buildParams = (): string => {
+    if (archery) return encodeArcheryParams(archeryFields());
     if (driverId) return encodeDriverParams(driverId, params.value.trim());
     const version = versionSelect.value;
     const raw = params.value;
     if (version) return encodeVersionParams(kind, version, raw);
     return raw;
   };
-  const request = (): ConnectionRequest => ({ kind, host: host.value.trim(), port: Number(port.value) || 0,
-    user: user.value.trim(), password: runtimeEditor?.usesHttp() ? "" : password.value, database: database.value.trim(), file: file.value.trim(),
+  const request = (): ConnectionRequest => ({ kind, host: host.value.trim(), port: archery ? 443 : Number(port.value) || 0,
+    user: user.value.trim(), password: runtimeEditor?.usesHttp() ? "" : password.value, database: database.value.trim(), file: archery ? "" : file.value.trim(),
     params: buildParams(), timeout_secs: 30 });
   let showTab = (_tab: string) => {};
   let tabExists = (_label: string) => false;
   const validate = (forTest = false): boolean => {
-    for (const control of [name, host, port, file, password, params]) control.removeAttribute("aria-invalid");
+    for (const control of [name, host, port, user, file, password, params, archeryInstance, archeryQueryLimit]) control.removeAttribute("aria-invalid");
     const invalid = (control: HTMLElement, message: string, tab = "常规"): false => {
       status.textContent = message; control.setAttribute("aria-invalid", "true"); showTab(tab); control.focus(); return false;
     };
     if (!name.value.trim()) return invalid(name, "请输入连接名称。");
+    if (archery) {
+      const problem = validateArcheryConnection(archeryFields());
+      const controls = { host, user, instanceName: archeryInstance, queryLimit: archeryQueryLimit };
+      if (problem?.field) return invalid(controls[problem.field], problem.message);
+      if (forTest && !password.value && !(existing?.password && !passwordChanged)) return invalid(password, "请输入 LDAP 密码后再测试。");
+      return true;
+    }
     if (!port.value.trim() || !port.checkValidity()) return invalid(port, "端口必须是 0–65535 之间的整数。");
     if (confirmEmptyPassword && !runtimeEditor?.usesHttp()) {
       if (!host.value.trim()) return invalid(host, "请输入主机 / 地址。");
@@ -245,15 +281,20 @@ export function openConnectionDialog(
   let stopWaiting: (() => void) | undefined;
   const setBusy = (busy: boolean): void => {
     if (closed) return;
+    const focused = document.activeElement;
     if (busy) dlg.el.setAttribute("aria-busy", "true");
     else dlg.el.removeAttribute("aria-busy");
     for (const button of dlg.footer.querySelectorAll<HTMLButtonElement>("button")) {
       if (button.textContent === "停止等待") { button.hidden = !testing; button.disabled = !testing; }
       else if (button.textContent !== "取消") button.disabled = busy;
     }
-    for (const control of [name, host, port, user, password, emptyPasswordCheckbox, database, file, params, versionSelect, saveCheckbox]) control.disabled = busy;
+    for (const control of [name, host, port, user, password, emptyPasswordCheckbox, database, file, params, versionSelect, saveCheckbox, archeryInstance, archeryQueryLimit]) control.disabled = busy;
     for (const button of general.querySelectorAll<HTMLButtonElement>("button")) button.disabled = busy;
     runtimeEditor?.setBusy(busy);
+    // 禁用或隐藏当前控件前后都保留弹窗内焦点，使 Escape 和 Tab 仍可用。
+    if (focused instanceof HTMLElement && dlg.el.contains(focused) && (focused.matches(":disabled") || focused.hidden)) {
+      [...dlg.footer.querySelectorAll<HTMLButtonElement>("button")].find(button => !button.disabled && !button.hidden)?.focus();
+    }
   };
   const dlg = new Dialog({ title: `${editing ? "连接属性" : "新建连接"} (${driver?.name ?? kindLabel(kind)})`, width: 580, height: 570,
     render: (body) => {
@@ -328,7 +369,7 @@ export function openConnectionDialog(
         const submission = runtimeEditor?.submission();
         const config: ConnectionConfig = { ...req, id: connectionId, name: name.value.trim(),
           password: runtimeEditor?.usesHttp() ? existing?.password ?? "" : saveCheckbox.checked ? existing?.password ?? "" : "", group: existing?.group ?? "",
-          read_only: existing?.read_only ?? false, keep_alive: existing?.keep_alive ?? false };
+          read_only: archery ? true : existing?.read_only ?? false, keep_alive: archery ? false : existing?.keep_alive ?? false };
         const savedPassword = runtimeEditor?.usesHttp() ? undefined : !saveCheckbox.checked ? "" : existing?.password && !passwordChanged ? undefined : password.value;
         saving = true; status.textContent = "正在保存连接…"; setBusy(true);
         try {
@@ -342,6 +383,7 @@ export function openConnectionDialog(
       } }, { label: "取消" },
     ],
   });
+  if (archery) status.textContent = [archeryParams?.warning, "只读查询 · 固定实例，可切换库 · 结果有限，非全量 · 会话过期需重连"].filter(Boolean).join(" ");
   prepareConnectionDialog(dlg); dlg.onClose(() => {
     closed = true; stopWaiting?.(); runtimeEditor?.dispose();
     if (previousFocus?.isConnected) previousFocus.focus();

@@ -222,6 +222,14 @@ pub fn capabilities(db: Option<&Db>, kind: &DbKind, read_only: bool, native_cand
     let native = matches!(db, Some(Db::Sqlite(_) | Db::Mysql(_) | Db::Postgres(_))) || db.is_none() && native_candidate && matches!(kind.protocol(), crate::models::Protocol::Sqlite | crate::models::Protocol::Mysql | crate::models::Protocol::Postgres);
     let tunnel = matches!(db, Some(Db::Http(http)) if http.tunnel_runtime().is_some());
     let cap = |level: &str, reason: &str| Capability { level: level.into(), reason: reason.into() };
+    if kind.id() == "archery" {
+        return Capabilities { version: 1, protocol: "archery-session".into(), read_only: true,
+            arbitrary_sql: cap("limited", "仅单条受限 SELECT，支持常见筛选、连接、聚合、排序及字面 LIMIT/OFFSET；已识别实例支持查询分页，不支持 WITH、未知函数或批量语句，结果受 Archery 权限、脱敏配置和行数限制"),
+            cancel: cap("unsupported", "未提供服务器取消接口；超时不自动重放 SQL"),
+            deadline: cap("limited", "HTTP 有界等待，无法证明服务端已停止；请核对 Archery 查询记录"),
+            manual_transaction: cap("unsupported", "Archery 仅查询，不支持跨请求事务"),
+            safe_browse: cap("unsupported", "仅支持授权目录与查询，不支持分页表浏览或全量导出") };
+    }
     if tunnel {
         return Capabilities { version: 1, protocol: "navkit-sql-tunnel/1".into(), read_only,
             arbitrary_sql: cap("limited", "单条受支持SELECT或参数化DML；服务端完整解析并核对命名空间，DDL/脚本/函数/手动事务未认证"),

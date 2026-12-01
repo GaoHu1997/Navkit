@@ -182,6 +182,7 @@ pub static CATALOG: &[KindMeta] = &[
     k("dolt", "Dolt", 3307, Protocol::Mysql, "relational"),
     k("custom_pg", "Custom (PostgreSQL)", 5432, Protocol::Postgres, "relational"),
     // ------------------------------------------------ 数仓分析
+    http("archery", "Archery", 443, "analytics", "archery", "仅查询；host 填完整 HTTPS 根 URL（可带部署前缀），LDAP 账号密码经 Archery 登录；instance_name 绑定实例，query_limit 可选。适配 v1.11.3 传统 Session API，有限 SELECT 支持 LIMIT/OFFSET 与已识别实例查询分页；暂不支持二次认证、写入、事务、表分页或文件导出。"),
     k("cloudberry", "Apache Cloudberry", 5432, Protocol::Postgres, "analytics"),
     k("clickhouse", "ClickHouse", 8123, Protocol::Clickhouse, "analytics"),
     k("databend", "Databend", 3307, Protocol::Mysql, "analytics"),

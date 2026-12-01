@@ -1012,6 +1012,122 @@ async function settledServerPageTotal(view) {
   }
 }
 
+function archeryPaginationHarness({ rows = 6, returned = 2, originalLimit = null } = {}) {
+  const h = serverPaginationHarness({ size: 3 });
+  h.app.connectionById = id => ({ id, name: id, kind: 'archery', read_only: true });
+  h.api.executionCapabilities = async () => ({ protocol: 'archery-session', read_only: true, cancel: { level: 'unsupported', reason: '平台不支持取消' } });
+  h.api.planQueryPagination = async (id, sql, limit, offset, namespace) => {
+    h.calls.push(['plan-page', id, sql, limit, offset, namespace]);
+    if (originalLimit !== null && offset >= originalLimit) return { mode: 'page', sql: null, limit: 2, empty: true };
+    const take = Math.min(2, originalLimit === null ? 2 : originalLimit - offset);
+    return { mode: 'page', sql: `PAGE ${offset} ${take}`, limit: take, empty: false };
+  };
+  h.api.executeSql = async (id, sql, namespace) => {
+    h.calls.push(['execute', id, sql, namespace]);
+    const [, offset, take] = /^PAGE (\d+) (\d+)$/.exec(sql) ?? ['', '0', '2'];
+    const data = Array.from({ length: Math.max(0, Math.min(returned, Number(take), rows - Number(offset))) }, (_, i) => [String(Number(offset) + i + 1)]);
+    return { sets: [{ columns: [{ name: 'id', data_type: 'BIGINT' }], rows: data, total: data.length, affected: 0, message: '' }], messages: [], elapsed_ms: 1 };
+  };
+  return h;
+}
+
+test('Archery query paging uses scoped planned SQL, platform page cap and cached previous pages without COUNT/keyset/export', async () => {
+  const h = archeryPaginationHarness();
+  await h.view.execute(h.sql, false);
+  assert.equal(h.calls.find(c => c[0] === 'execute')[2], 'PAGE 0 2');
+  assert.equal(h.calls.find(c => c[0] === 'execute')[3], 'tenant_a');
+  assert.equal(h.view.serverPage.limit, 2);
+  assert.equal(h.view.statusInfo().pageText, '本页 2 行（平台限制，总数未知）');
+  await h.view.loadResultPage('next');
+  assert.equal(h.calls.filter(c => c[0] === 'execute').at(-1)[2], 'PAGE 2 2');
+  assert.equal(h.calls.filter(c => c[0] === 'plan-page').at(-1)[5], 'tenant_a');
+  await h.view.loadResultPage('previous');
+  assert.equal(h.count('execute'), 2);
+  assert.deepEqual(plain(h.tab.results.sets[0].rows), [['1'], ['2']]);
+  for (const type of ['keyset-info', 'plan-keyset', 'count-page']) assert.equal(h.count(type), 0, type);
+  await assert.rejects(h.view.exportResultSnapshot(exportOptions, h.view.captureResultExport()), /Archery.*不支持文件导出/);
+  for (const type of ['export-spool', 'export-loaded', 'export-requery']) assert.equal(h.count(type), 0, type);
+  h.view.destroy();
+});
+
+test('Archery short platform pages advance actual offsets and previous page returns to visited offset without missing rows', async () => {
+  const h = archeryPaginationHarness({ rows: 3, returned: 1 });
+  await h.view.execute(h.sql, false); h.view.renderResultPager();
+  assert.equal(h.view.pageButtons[2].disabled, false, 'short page is not proof of the end');
+  await h.view.loadResultPage('next');
+  assert.equal(h.calls.filter(c => c[0] === 'execute').at(-1)[2], 'PAGE 1 2');
+  await h.view.loadResultPage('previous');
+  assert.equal(h.count('execute'), 2);
+  assert.deepEqual(plain(h.tab.results.sets[0].rows), [['1']]);
+  await h.view.loadResultPage('next'); assert.equal(h.count('execute'), 2);
+  await h.view.loadResultPage('next');
+  assert.equal(h.calls.filter(c => c[0] === 'execute').at(-1)[2], 'PAGE 2 2');
+  assert.deepEqual(plain(h.tab.results.sets[0].rows), [['3']]);
+  h.view.renderResultPager(); assert.equal(h.view.pageNumberInput.value, '3');
+  await h.view.loadResultPage('next');
+  assert.equal(h.count('execute'), 4);
+  assert.deepEqual(plain(h.tab.results.sets[0].rows), [['3']], 'empty tail keeps the last useful page');
+  h.view.renderResultPager(); assert.equal(h.view.pageButtons[2].disabled, true);
+  await h.view.loadResultPage('next');
+  assert.equal(h.count('execute'), 4, 'known empty tail is not requested again');
+  assert.equal(h.view.pageButtons[3].disabled, true); assert.equal(h.view.serverPageTotal, null);
+  assert.equal(h.count('count-page'), 0); h.view.destroy();
+});
+
+test('Archery revisiting an evicted page with a changed platform limit rebuilds forward history', async () => {
+  const h = archeryPaginationHarness({ rows: 30 });
+  await h.view.execute(h.sql, false);
+  for (let i = 0; i < 8; i++) await h.view.loadResultPage('next');
+  assert.equal(h.view.serverPageCache.has(0), false);
+  const execute = h.api.executeSql;
+  h.api.executeSql = async (...args) => {
+    const result = await execute(...args);
+    if (args[1] === 'PAGE 0 2') {
+      result.sets[0].rows = result.sets[0].rows.slice(0, 1);
+      result.sets[0].total = 1;
+    }
+    return result;
+  };
+  await h.view.loadResultPage('first');
+  assert.deepEqual(plain(h.view.serverPage.offsets), [0]);
+  assert.equal(h.view.serverPageCache.size, 1, 'incompatible forward pages are discarded');
+  await h.view.loadResultPage('next');
+  assert.equal(h.calls.filter(c => c[0] === 'execute').at(-1)[2], 'PAGE 1 2');
+  h.view.renderResultPager(); assert.equal(h.view.pageNumberInput.value, '2');
+  const executions = h.count('execute');
+  await h.view.loadResultPage('previous');
+  assert.deepEqual(plain(h.tab.results.sets[0].rows), [['1']]);
+  h.view.renderResultPager(); assert.equal(h.view.pageNumberInput.value, '1');
+  assert.equal(h.count('execute'), executions, 'previous uses the rebuilt path and cached origin');
+  h.view.destroy();
+});
+
+test('Archery original LIMIT exhaustion performs no extra SQL and previous/next preserves cached partial final page', async () => {
+  const h = archeryPaginationHarness({ originalLimit: 3 });
+  await h.view.execute(h.sql, false); await h.view.loadResultPage('next');
+  assert.deepEqual(plain(h.tab.results.sets[0].rows), [['3']]);
+  await h.view.loadResultPage('next'); assert.equal(h.count('execute'), 2);
+  assert.equal(h.view.serverPage.endOffset, 3);
+  await h.view.loadResultPage('previous'); assert.deepEqual(plain(h.tab.results.sets[0].rows), [['1'], ['2']]);
+  await h.view.loadResultPage('next'); assert.deepEqual(plain(h.tab.results.sets[0].rows), [['3']]);
+  assert.equal(h.count('execute'), 2); h.view.destroy();
+});
+
+test('Archery failed page is never automatically replayed and unknown instance falls back to original finite query', async () => {
+  const h = archeryPaginationHarness(); await h.view.execute(h.sql, false);
+  h.api.executeSql = async () => { h.calls.push(['failed-execute']); throw new Error('Archery expired'); };
+  await h.view.loadResultPage('next');
+  assert.equal(h.count('failed-execute'), 1); assert.match(h.view.lastMessages[0].text, /Archery expired/);
+  assert.deepEqual(plain(h.tab.results.sets[0].rows), [['1'], ['2']]); h.view.destroy();
+  const fallback = archeryPaginationHarness();
+  fallback.api.planQueryPagination = async () => ({ mode: 'unsupported', reason: '无法确认实例类型' });
+  await fallback.view.execute(fallback.sql, false);
+  assert.equal(fallback.calls.find(c => c[0] === 'execute')[2], fallback.sql);
+  assert.equal(fallback.view.serverPage, null);
+  assert.match(fallback.view.statusInfo().pageText, /本次返回.*非全量/);
+  assert.equal(fallback.count('count-page'), 0); fallback.view.destroy();
+});
+
 test('server pagination initial query sends page SQL not original SQL and caches readonly without spool', async () => {
   const h = serverPaginationHarness(); await h.view.execute(h.sql, false);
   assert.equal(h.count('execute'), 1); assert.equal(h.calls.find(c => c[0] === 'execute')[2], 'PAGE 0 2');

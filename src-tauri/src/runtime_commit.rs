@@ -199,6 +199,11 @@ pub fn save_connection(storage: &crate::storage::Store, root: &Path, cfg: Connec
     save_with_stop(storage, root, cfg, password, submission, StopAfter::Never)
 }
 fn save_with_stop(storage: &crate::storage::Store, root: &Path, mut cfg: ConnectionConfig, password: Option<&str>, submission: Option<&RuntimeSubmission>, stop: StopAfter) -> Result<CommitResult> {
+    if cfg.kind.id() == "archery" {
+        cfg.read_only = true;
+        crate::archery::Archery::validate_config(&cfg)?;
+        if submission.is_some() { bail!("ARCHERY_CONFIG: Archery 暂不支持自定义隧道或运行时认证配置"); }
+    }
     valid_id(&cfg.id)?; recover(storage, root, &cfg.id)?;
     let store = Store::new(root); let _lock = store.lock()?;
     let snapshot = storage.snapshot_checked().map_err(anyhow::Error::msg)?;

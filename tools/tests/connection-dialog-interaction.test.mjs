@@ -181,6 +181,7 @@ test('advanced option diagnostics cannot keep connection test busy forever', () 
 
 for (const close of ['取消', '关闭', 'Escape']) test(`closing via ${close} ignores pending completion and leaves reopened dialog intact`, () => withPage(async page => {
   await fillPassword(page); await testButton(page).click();
+  assert.equal(await page.getByRole('button', { name: '停止等待', exact: true }).evaluate(el => el === document.activeElement), true);
   if (close === 'Escape') await page.keyboard.press('Escape');
   else await page.getByRole('button', { name: close, exact: true }).click();
   assert.equal(await page.locator('.dialog').count(), 0);
@@ -197,4 +198,97 @@ test('anonymous H2 is not forced to provide a password and saving does not requi
   await page.waitForFunction(() => !document.querySelector('.dialog').hasAttribute('aria-busy'));
   await page.getByRole('button', { name: '保存', exact: true }).click();
   assert.equal(await page.evaluate(() => saves.length), 1);
+}));
+
+const fillArchery = async page => {
+  await page.getByLabel('平台地址', { exact: true }).fill('https://archery.example.com:8443/prefix/');
+  await page.getByLabel('LDAP 账号', { exact: true }).fill('ldap-user');
+  await page.getByLabel('LDAP 密码', { exact: true }).fill('ldap-secret');
+  await page.getByLabel('实例名称', { exact: true }).fill('actual-instance');
+};
+
+test('Archery dedicated fields are accessible and test/save encode the same readonly config', () => withPage(async page => {
+  await page.evaluate(() => { dialog.close(); openForm(null, 'archery'); });
+  assert.equal(await page.getByLabel('平台地址', { exact: true }).inputValue(), '');
+  assert.equal(await page.getByLabel('查询行数', { exact: true }).inputValue(), '1000');
+  for (const label of ['连接名称', '平台地址', 'LDAP 账号', '实例名称', '查询行数']) {
+    assert.equal(await page.getByLabel(label, { exact: true }).getAttribute('required'), '');
+  }
+  assert.equal(await page.getByLabel('端口', { exact: true }).count(), 0);
+  assert.equal(await page.getByLabel('附加参数', { exact: true }).count(), 0);
+  assert.equal(await page.getByLabel('数据库驱动版本', { exact: true }).count(), 0);
+  assert.match(await status(page).innerText(), /只读查询.*非全量.*过期需重连/);
+  await fillArchery(page);
+  await page.getByLabel('默认库', { exact: true }).fill('default-db');
+  await page.getByLabel('查询行数', { exact: true }).fill('500');
+  await testButton(page).click();
+  assert.equal(await page.getByLabel('实例名称', { exact: true }).isDisabled(), true);
+  const request = await page.evaluate(() => calls[0][0]);
+  assert.equal(request.host, 'https://archery.example.com:8443/prefix/');
+  assert.equal(request.port, 443);
+  assert.equal(request.user, 'ldap-user');
+  assert.equal(request.password, 'ldap-secret');
+  assert.equal(request.database, 'default-db');
+  assert.deepEqual(JSON.parse(request.params), { instance_name: 'actual-instance', query_limit: 500 });
+  assert.doesNotMatch(request.params, /ldap-secret|password|user|session/);
+  await page.evaluate(() => pending[0].resolve({ ok: true }));
+  await page.waitForFunction(() => !document.querySelector('.dialog').hasAttribute('aria-busy'));
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  const result = await page.evaluate(() => saves[0]);
+  assert.equal(result.config.params, request.params);
+  assert.equal(result.config.read_only, true);
+  assert.equal(result.config.keep_alive, false);
+  assert.equal(result.password, 'ldap-secret');
+}));
+
+test('Archery legacy config refills and preserves encrypted password until explicit replacement/removal', () => withPage(async page => {
+  await page.evaluate(() => { dialog.close(); window.archerySaved = { ...saved, kind: 'archery', host: 'https://archery.example.com/prefix/', user: 'ldap-user', params: 'instance_name=saved-instance;query_limit=10000;password=legacy-secret', read_only: false, keep_alive: true }; openForm(archerySaved); });
+  assert.equal(await page.getByLabel('实例名称', { exact: true }).inputValue(), 'saved-instance');
+  assert.equal(await page.getByLabel('查询行数', { exact: true }).inputValue(), '10000');
+  assert.match(await page.getByLabel('LDAP 密码', { exact: true }).getAttribute('placeholder'), /留空保持不变/);
+  await testButton(page).click();
+  assert.equal(await page.evaluate(() => calls[0][2]), true);
+  assert.doesNotMatch(await page.evaluate(() => calls[0][0].params), /legacy-secret|password/);
+  await page.evaluate(() => pending[0].resolve({ ok: true }));
+  await page.waitForFunction(() => !document.querySelector('.dialog').hasAttribute('aria-busy'));
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  assert.deepEqual(await page.evaluate(() => ({ password: saves[0].password, stored: saves[0].config.password, readOnly: saves[0].config.read_only, keepAlive: saves[0].config.keep_alive })), { password: undefined, stored: 'ciphertext', readOnly: true, keepAlive: false });
+  await page.evaluate(() => openForm(archerySaved));
+  await page.getByLabel('LDAP 密码', { exact: true }).fill('replacement-secret');
+  await testButton(page).click();
+  assert.equal(await page.evaluate(() => calls[1][2]), false);
+  assert.equal(await page.evaluate(() => calls[1][0].password), 'replacement-secret');
+  await page.evaluate(() => pending[1].resolve({ ok: true }));
+  await page.waitForFunction(() => !document.querySelector('.dialog').hasAttribute('aria-busy'));
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  assert.equal(await page.evaluate(() => saves[1].password), 'replacement-secret');
+  await page.evaluate(() => openForm(archerySaved));
+  await page.getByRole('checkbox', { name: '保存密码（加密保存在本地）', exact: true }).uncheck();
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  assert.deepEqual(await page.evaluate(() => ({ password: saves[2].password, stored: saves[2].config.password })), { password: '', stored: '' });
+}));
+
+test('invalid Archery fields block both test/save and expose status-linked focused errors', () => withPage(async page => {
+  await page.evaluate(() => { dialog.close(); openForm(null, 'archery'); });
+  await fillArchery(page);
+  for (const [label, value] of [['平台地址', 'http://localhost'], ['LDAP 账号', ' '], ['实例名称', ' '], ['查询行数', '0'], ['查询行数', '10001'], ['查询行数', '1.5']]) {
+    await fillArchery(page); await page.getByLabel('查询行数', { exact: true }).fill('1000');
+    const control = page.getByLabel(label, { exact: true }); await control.fill(value);
+    await testButton(page).click();
+    assert.equal(await control.getAttribute('aria-invalid'), 'true');
+    assert.equal(await control.evaluate(el => el === document.activeElement), true);
+    assert.ok((await control.getAttribute('aria-describedby')).split(' ').includes(await status(page).getAttribute('id')));
+    await page.getByRole('button', { name: '保存', exact: true }).click();
+    assert.equal(await page.evaluate(() => calls.length), 0);
+    assert.equal(await page.evaluate(() => saves.length), 0);
+  }
+  await fillArchery(page); await page.getByLabel('查询行数', { exact: true }).fill('1000');
+  await page.getByLabel('LDAP 密码', { exact: true }).fill('');
+  await testButton(page).click(); assert.match(await status(page).innerText(), /LDAP 密码/);
+  assert.equal(await page.evaluate(() => calls.length), 0);
+  await page.getByRole('tab', { name: '高级', exact: true }).click();
+  const help = await page.getByRole('tabpanel').filter({ visible: true }).innerText();
+  assert.match(help, /权限.*审计脱敏.*服务端/);
+  assert.match(help, /每次请求（含每页）上限.*LIMIT\/OFFSET.*查询窗口翻页，总数未知/);
+  assert.match(help, /表数据浏览、写入、事务和文件导出不支持/);
 }));

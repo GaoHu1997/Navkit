@@ -532,11 +532,11 @@ export const api = {
     names: string[],
     rows: (string | null)[][],
   ) => call<number>("export_query_result", { opts, names, rows }),
-  /** 查询页服务器分页规划：只生成当前页 SQL，不执行、不发 SQL。 */
-  planQueryPagination: (connectionId: string, sql: string, limit: number, offset: number) =>
-    call<{ mode: "page" | "unsupported"; sql: string | null; reason: string | null }>(
+  /** 查询页服务器分页规划：不执行 SQL；平台连接可读取实例类型元数据。 */
+  planQueryPagination: (connectionId: string, sql: string, limit: number, offset: number, namespace = "") =>
+    call<{ mode: "page" | "unsupported"; sql: string | null; reason: string | null; limit?: number | null; empty?: boolean }>(
       "plan_query_pagination",
-      { connectionId, sql, limit, offset },
+      { connectionId, sql, limit, offset, namespace },
     ),
   /** 查询页服务器分页精确总数：后台执行一次 COUNT；不能安全统计时 supported=false。 */
   countServerQueryPage: (connectionId: string, sql: string, namespace: string) =>

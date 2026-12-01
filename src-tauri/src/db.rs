@@ -87,6 +87,10 @@ fn sqlite_file(req: &ConnectionRequest) -> Result<String> {
 /// SQL Server / Redis / MongoDB 为原生客户端；ClickHouse 走 HTTP；
 /// HTTP REST 类由 http_db 按适配器分发；其余走系统 ODBC。
 pub async fn open(req: &ConnectionRequest) -> Result<Db> {
+    // Archery 不能通过篡改 params 绕过查询网关、改走自定义 JDBC/ODBC。
+    if req.kind.id() == "archery" {
+        return Ok(Db::Http(crate::http_db::HttpDb::connect(req.kind.clone(), req).await?));
+    }
     // Explicit structured JDBC/ODBC bindings are authoritative and are not SSH key-value parameters.
     // Native SQLx transports retain the tunnel in every physical pool, never in a global keepalive vector.
     let timeout = Duration::from_secs(req.timeout_secs.max(1));
@@ -812,6 +816,9 @@ pub async fn execute(
                 }
                 let r = h.run(&h.database, "", trimmed).await?;
                 let n = r.rows.len() as u64;
+                let message = if h.kind.id() == "archery" {
+                    "仅展示 Archery 按服务端权限及脱敏配置返回的有限结果；行数不代表全量，各页不是一致性快照。".into()
+                } else { String::new() };
                 sets.push(crate::models::ResultSet {
                     columns: r
                         .columns
@@ -828,7 +835,7 @@ pub async fn execute(
                     affected: 0,
                     elapsed_ms: 0,
                     ok: true,
-                    message: String::new(),
+                    message,
                     has_rows: true,
                     primary_keys: Vec::new(),
                     total: n,

@@ -105,12 +105,31 @@ pub struct HttpExportPage {
     pub next: Option<String>,
 }
 
+/// 查询分页规划；空页无需发送 SQL，limit 为实际请求预算。
+#[derive(Debug, serde::Serialize)]
+pub struct HttpQueryPagePlan {
+    pub mode: String,
+    pub sql: Option<String>,
+    pub reason: Option<String>,
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub empty: bool,
+}
+impl HttpQueryPagePlan {
+    pub(crate) fn unsupported(reason: &str) -> Self {
+        Self { mode: "unsupported".into(), sql: None, reason: Some(reason.into()), limit: None, empty: false }
+    }
+}
+
 /// HTTP 适配器统一接口。
 #[path = "jdbc_mutation.rs"]
 pub mod relational;
 
 #[async_trait]
 pub trait HttpAdapter: Send + Sync {
+    /// 返回 None 时调用方沿用通用分页规划，不额外发起探测。
+    async fn plan_query_page(&self, _sql: &str, _limit: u64, _offset: u64) -> Result<Option<HttpQueryPagePlan>> { Ok(None) }
+
     /// Only the certified SQL tunnel exposes owned cancellation/drain to C1.
     fn tunnel_runtime(&self) -> Option<std::sync::Arc<crate::http_tunnel::TunnelRuntime>> { None }
     async fn shutdown(&self) {}
@@ -2959,9 +2978,13 @@ impl HttpDb {
     pub(crate) fn tunnel_runtime(&self) -> Option<std::sync::Arc<crate::http_tunnel::TunnelRuntime>> { self.adapter.tunnel_runtime() }
     pub(crate) async fn shutdown(&self) { self.adapter.shutdown().await; }
     pub(crate) fn shares_session_namespace(&self) -> bool {
-        self.kind.id() == "h2" || self.adapter.shares_session_namespace()
+        matches!(self.kind.id(), "h2" | "archery") || self.adapter.shares_session_namespace()
     }
-    /// Share the existing serialized JDBC session; keep each view's namespace.
+    /// Plan through the existing shared HTTP adapter without creating another session.
+    pub(crate) async fn plan_query_page(&self, sql: &str, limit: u64, offset: u64) -> Result<Option<HttpQueryPagePlan>> {
+        self.adapter.plan_query_page(sql, limit, offset).await
+    }
+    /// Share the existing session; keep each view's namespace.
     pub(crate) fn with_namespace(&self, database: &str) -> Self {
         Self { adapter: self.adapter.clone(), kind: self.kind.clone(),
             database: database.into(), version: self.version.clone() }
@@ -2982,6 +3005,10 @@ impl HttpDb {
         self.adapter.apply_row_plan(plan).await
     }
     pub async fn connect(kind: DbKind, req: &ConnectionRequest) -> Result<Self> {
+        if kind.id() == "archery" {
+            let adapter = crate::archery::Archery::connect(req).await?;
+            return Self::from_adapter(req, Box::new(adapter)).await;
+        }
         let meta = kind
             .meta()
             .ok_or_else(|| anyhow!("未知数据源类型: {}", kind.id()))?;

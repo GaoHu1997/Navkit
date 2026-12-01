@@ -52,6 +52,7 @@ mod execution_grants;
 mod execution_policy;
 pub mod models;
 mod http_db;
+mod archery;
 mod http_tunnel_protocol;
 mod http_tunnel;
 mod http_tunnel_adapter;

@@ -59,6 +59,7 @@ export const DB_KINDS: KindInfo[] = [
   { id: "custom_mysql", label: "Custom (MySQL)", port: 3306, category: "relational", protocol: "mysql", driver: "", note: "", planned: false },
   { id: "dolt", label: "Dolt", port: 3307, category: "relational", protocol: "mysql", driver: "", note: "", planned: false },
   { id: "custom_pg", label: "Custom (PostgreSQL)", port: 5432, category: "relational", protocol: "postgres", driver: "", note: "", planned: false },
+  { id: "archery", label: "Archery", port: 443, category: "analytics", protocol: "http", driver: "", note: "仅查询；host 填完整 HTTPS 根 URL（可带部署前缀），LDAP 账号密码经 Archery 登录；instance_name 绑定实例，query_limit 可选。适配 v1.11.3 传统 Session API，有限 SELECT 支持 LIMIT/OFFSET 与已识别实例查询分页；暂不支持二次认证、写入、事务、表分页或文件导出。", planned: false },
   { id: "cloudberry", label: "Apache Cloudberry", port: 5432, category: "analytics", protocol: "postgres", driver: "", note: "", planned: false },
   { id: "clickhouse", label: "ClickHouse", port: 8123, category: "analytics", protocol: "clickhouse", driver: "", note: "", planned: false },
   { id: "databend", label: "Databend", port: 3307, category: "analytics", protocol: "mysql", driver: "", note: "", planned: false },

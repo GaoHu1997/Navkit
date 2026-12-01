@@ -4,7 +4,7 @@
 > 不是过程记录。任何一条能力的代码入口都必须可打开核对。
 > 更新规则见 `.agents/skills/docs-lifecycle/SKILL.md`。
 >
-> 最后核对：2026-11-19｜代码基线：main 工作树（`5d90efb` + 查询结果页脚/表设计默认值下拉/备份成功卡/MySQL 结构同步身份查询修复、关系图渐进加载/读取预算优化、TiDB 用户列表兼容修复、显示字段列表反馈与对齐修复、标题栏更新/重启忙碌反馈及其它并行/既有修改；保留既有 IPC/例程/分页/数据源修复，新增受控数据管线代码、本地正确性/规模验证与显式策略；性能改动仍待用户逐项决定保留，不代表已发布桌面程序）。2026-11-16 已把 `feature/query-server-pagination` 与 `perf/stream-preview-eval-20261115` 合并进 main，原独立工作树的结构性结论在下方保留为历史证据，不再代表"未合并"事实。
+> 最后核对：2026-12-01｜代码基线：main 工作树（`dc22eb2` + Archery 只读查询连接、SQL 分页修复及其回归；既有能力与历史验收结论见下方）。本次分页修复尚未重建或替换桌面 exe，以下 11 月 30 日二进制记录不包含分页修复。2026-11-30 22:45 已在本地重新构建 Windows release exe 并替换便携目录 `D:\devlop\NavKit-portable`（v1.0.4，SHA256 8768D23…）并做启动冒烟；仍未提交/推送/发布，现场验收见 §三/§六。历史发布、实库和性能结果不自动覆盖本次改动。2026-11-16 已把 `feature/query-server-pagination` 与 `perf/stream-preview-eval-20261115` 合并进 main，原独立工作树的结构性结论在下方保留为历史证据，不再代表"未合并"事实。
 
 > 最新修复验收基线：2026-11-14 Windows 程序 `5670dd85…6b930a84`，公开大总量预览完成判定已修复并经真实 IPC 验证；旧 F44373CB 失败结论保留为历史，后续未验收改动不覆盖本结论。
 
@@ -23,6 +23,21 @@ NavKit 是 **Tauri 2 + Rust + 原生 TypeScript** 的桌面数据库客户端，
 
 ## 三、当前验证状态
 
+
+### 2026-12-01 Archery 只读查询与 SQL 分页（PL-29 / STORY-ARCHERY-001，⏳ 待现场验收）
+
+- 来源 / 归属 / 状态：用户提出新增 Archery 连接并明确“只做查询，ldap 账号密码登录”，随后授权继续本地实现。归属现有连接与 SQL 查询能力；负责人 lead，P1。代码开发完成、待验收；接口探索和首版原型后补录需求及方案，不虚构前置审批。无生产连接、推送或发布授权。
+- AC-STORY-ARCHERY-001-01（连接表单与凭据）：[目录注册](<../../src-tauri/src/catalog.rs>)新增 Archery；[专用表单](<../../src/dialogs/ConnectionDialog.ts>)与[参数校验](<../../src/core/archery-connection.ts>)共用测试/保存编码。完整平台 URL 可带部署前缀及端口；一个连接绑定手动填写的实际实例名，可填默认库并切库。查询行数为每次请求（含每页）上限，1–10000，默认 1000，平台可进一步收紧；参数只存 instance_name/query_limit，密码复用既有本地加密渠道，留空保留原密文；Session 只在内存。
+- AC-STORY-ARCHERY-001-02（协议与结果）：[独立适配器](<../../src-tauri/src/archery.rs>)使用官方 v1.11.3 传统 Django Session/CSRF 契约：GET login/、POST authenticate/、GET instance/instance_resource/、GET group/user_all_instances/（分页类型探测）、POST query/；只接受完整登录回执与新 sessionid。目录支持单列名称元组和字符串，查询保留列名、NULL、Unicode 与数值表示。绑定[现有 HTTP 层](<../../src-tauri/src/http_db.rs>)并共享切库 Session，不走数据库或 LDAP 直连，不自动猜测新版 REST 接口。
+- AC-STORY-ARCHERY-001-03（有限只读查询）：SQL 在命令及适配器两层完整解析；允许单条 SELECT、常用 WHERE/JOIN/GROUP BY/HAVING/ORDER BY、整数字面值 LIMIT/OFFSET、MySQL LIMIT m,n 与有限内置函数。不支持 WITH、子查询、UNION/集合运算、FETCH、CAST、窗口/用户函数、变量、写入/DDL/事务、锁、提示与执行注释；SQL 上限 256 KiB、512 个有效词法单元、表达式深度 64。允许函数为 COUNT/SUM/MIN/MAX/AVG/LOWER/UPPER/COALESCE/ROUND/ABS/LENGTH/CHAR_LENGTH/CONCAT/NULLIF/IFNULL。这是保守语法门禁，不能证明任意厂商 SELECT 无副作用；权限、审计和脱敏仍由平台策略决定。登录失效、拒绝及超时不自动重放 SQL，超时不代表服务端已停止。
+- AC-STORY-ARCHERY-001-04（能力边界）：[保存提交](<../../src-tauri/src/runtime_commit.rs>)与[存储载入/写入](<../../src-tauri/src/storage.rs>)强制只读；[连接入口](<../../src-tauri/src/db.rs>)防止替代驱动参数绕过。[能力声明](<../../src-tauri/src/execution.rs>)及[前端守卫](<../../src/core/App.ts>)关闭事务、表数据浏览、自动 COUNT/Keyset、导入和文件导出；查询窗口 SQL 分页按下述 CR-ARCHERY-001 执行；[后端导出守卫](<../../src-tauri/src/commands.rs>)覆盖任务、行快照、缓存与重查通道。[对象工具](<../../src/core/objectBrowser.ts>)禁用设计/修改/表浏览，仍允许本地保存查询。分页页脚明确“本页 N 行（平台限制，总数未知）”，单次回退显示“本次返回 N 行（受平台限制，非全量）”；不伪造列类型/主键或结构采样。
+- CR-ARCHERY-001 / BUG-ARCHERY-PAGE-001（AC-PAGE-01～05）：用户指出“为什么不支持分页查询，sql 应该是可以的啊”，修复初版人为禁用 OFFSET/查询分页的问题。[分页规划](<../../src-tauri/src/archery_pagination.rs>)保留用户原始 LIMIT/OFFSET 范围，每页取客户端预算、连接上限和原范围剩余量的最小值；偏移溢出拒绝，原 LIMIT 耗尽不发 SQL，初始 LIMIT 0 保留列元数据。通过绑定实例唯一名称及 db_type 只为 MySQL/PostgreSQL/ClickHouse 生成 LIMIT/OFFSET；未知、重复或无权读取类型时解释后回退原始一次有限查询，网络/会话错误不回退重放。各页共享原 Session/namespace，平台短页按实际行数前进，上一页记录访问起点；最多缓存既有页预算，缓存未命中会重新请求；旧页重查行数变化且后续起点不再连续时，清除后续历史/缓存并重建路径。下一页为空时保留当前结果并停用下一页，总数未知且不自动 COUNT/Keyset。建议稳定 ORDER BY，各页不是一致性快照。代码入口：[命令](<../../src-tauri/src/commands.rs>)、[HTTP 规划钩子](<../../src-tauri/src/http_db.rs>)、[查询交互](<../../src/core/App.ts>)。
+- AC-STORY-ARCHERY-001-05（网络与错误）：HTTPS 严格证书校验，禁重定向/代理/自动重试；仅字面四段 127.* 或 [::1] 允许 HTTP 用于隔离测试。响应体最多 8 MiB、结果行数不得超请求上限；固定端点与受限 cookie，服务器响应/异常详情不透出凭据。自定义 cookie 名、SSO/二次认证及自定义 TLS/SSH 配置不在本期范围。
+- AC-STORY-ARCHERY-001-06 / AC-PAGE-06（Rust，2026-12-01）：Windows/main 工作树，`$env:CARGO_INCREMENTAL='0'; cargo test --manifest-path src-tauri/Cargo.toml --lib archery --offline` 最终默认并行 **23 passed / 0 failed**（[适配器及分页模拟测试](<../../src-tauri/src/archery_tests.rs>)22项、导出守卫1项）。前次并行22通过/1失败发生在1秒超时用例的模拟登录阶段，未到达待测查询；已让登录使用正常期限，仅在目标查询/探测前换成1秒请求期限，保留原Session与超时后零重放断言，随后整组并行通过。`cargo check --manifest-path src-tauri/Cargo.toml --lib --offline` 与3份新Rust文件的1.95工具链格式检查通过。均不代表完整Rust测试或真实Archery/LDAP/TLS/权限验收；共享Session本地测试覆盖HttpDb层和前端namespace传参，未贯通真实IPC命令服务全链路，该衔接仍在ARCHERY-ACCEPT-001验收范围。
+- AC-PAGE-06（前端与审查，2026-12-01）：9文件整轮 **472 tests / 470 passed / 2 failed / 0 skipped**；失败为旧分页说明断言及测试连接禁用当前按钮后焦点丢到 body、Escape 无法关闭。已更新断言，并在当前控件禁用/隐藏时将焦点移到可用页脚按钮。修复后 `node --test --test-concurrency=1 tools/tests/connection-dialog-interaction.test.mjs` **21 passed / 0 failed**；独立审查另发现缓存淘汰后旧页重查行数变化导致历史起点错误，补充断链清理后 `node --test --test-concurrency=1 tools/tests/sql-completion-execution.test.mjs` **84 passed / 0 failed**，含5组 Archery 分页/缓存/范围/失败场景；独立只读复核确认该缺陷已解决。其余7文件在整轮通过，未重复计数。整轮复现：`node --test --test-concurrency=1 tools/tests/archery-connection.test.mjs tools/tests/object-browser.test.mjs tools/tests/sql-completion-execution.test.mjs tools/tests/query-result-panel.test.mjs tools/tests/query-result-host.test.mjs tools/tests/execution-controller.test.mjs tools/tests/connection-dialog-interaction.test.mjs tools/tests/http-runtime-profile.test.mjs tools/tests/runtime-profile.test.mjs`。最终 `npm run build`（TypeScript + Vite）通过，保留既有chunk/静态动态混用警告。入口：[配置单测](<../../tools/tests/archery-connection.test.mjs>)、[表单夹具](<../../tools/tests/connection-dialog-interaction.test.mjs>)、[对象守卫](<../../tools/tests/object-browser.test.mjs>)、[查询执行行为](<../../tools/tests/sql-completion-execution.test.mjs>)。浏览器IPC是显式mock，不能当作真实LDAP认证。
+- 使用与现场验收：重新编译桌面程序后，在新建连接选择 Archery，填完整 HTTPS 平台根 URL、LDAP 账号密码、实例名、可选默认库和行数，测试并保存；选择数据库后新建查询执行受限 SELECT，可手写 LIMIT/OFFSET 或在已识别实例上使用上一页/下一页。ARCHERY-ACCEPT-001：在获授权的隔离环境核对部署版本/前缀/有效证书、真实 LDAP 登录、库表目录、查询权限及脱敏配置、原始 LIMIT 范围、平台行数收紧下的逐页结果及失效会话不重放。未提供实际版本、URL 与测试环境，故仍为 ⏳；不要求在对话提供明文密码。
+- UI / 数据 / 交付：复用现有连接窗口，[现行交互说明](<../design/DESIGN.md#6121-archery-查询连接pl-29--story-archery-001>)；复用 ConnectionConfig，无新表或结构迁移。2026-11-30 22:51 已按 [build.ps1](<../../build.ps1>) 重建 Windows release exe（v1.0.4，SHA256 `8768D232A199E7D353A769E099D17C1CC2B0AAAE6784EA251E09A2D3B6FB22B8`）并原地替换便携目录 `D:\devlop\NavKit-portable\NavKit.exe`，`data\`（连接、密钥、收藏、备份、日志）哈希前后一致；隔离目录启动冒烟通过（窗口正常、自动创建 data\\）。未提交/推送/发布，未做真实 Archery 现场验收。该 exe 为分页修复前版本；本次只更新源码/测试/文档，需再次构建桌面程序才能使用查询窗口分页。回退可删除 Archery 连接并使用旧版，既有其它连接格式不变。
+- 契约参考：官方固定标签 v1.11.3 的 [URL](https://github.com/hhyo/Archery/blob/v1.11.3/sql/urls.py)、[认证](https://github.com/hhyo/Archery/blob/v1.11.3/common/auth.py)、[目录](https://github.com/hhyo/Archery/blob/v1.11.3/sql/instance.py)、[查询](https://github.com/hhyo/Archery/blob/v1.11.3/sql/query.py)；只核对协议并自行实现，未复制外部代码、品牌资源或引入新依赖。未探测目标服务器版本，不宣称支持全部版本或厂商。
 
 ### 2026-11-19 标题栏更新/重启忙碌反馈（BUG-UPD-BUSY-001，⏳ 待用户桌面验收）
 
@@ -286,6 +301,7 @@ NavKit 是 **Tauri 2 + Rust + 原生 TypeScript** 的桌面数据库客户端，
 | 连接参数与 TLS：CA、主机名、客户端证书 | `src-tauri/src/connection_params.rs` | ⏳ | 真实 CA/mTLS 网络实测未跑；不能明文降级 |
 | SSH 隧道：known_hosts 校验、密钥变化拒绝 | `src-tauri/src/connection_runtime.rs` | 🚧 | SSH+TLS 身份分离未支持；真实 SSH 认证未实测 |
 | HTTP 数据库隧道：JDBC sidecar 网关 | `bridge/http-tunnel/NavkitHttpTunnel.java`、`src-tauri/src/http_db.rs` | ✅ | 本机临时 HTTPS/Java 11/H2 参考服务全链路通过；不等同通用代理，其他目标仍拒 |
+| Archery：LDAP 平台登录、有限 SELECT 与 SQL 分页 | [适配器](<../../src-tauri/src/archery.rs>)、[表单](<../../src/dialogs/ConnectionDialog.ts>)、[查询守卫](<../../src/core/App.ts>) | ⏳ | v1.11.3 传统 Session 契约；固定实例、可切库；本地模拟通过，已识别 MySQL/PostgreSQL/ClickHouse 查询窗口分页；实际版本/LDAP/证书/权限/分页待验；无写入、事务、表数据浏览及文件导出 |
 | 连接保活：真实端点 generation、owned lease | `src-tauri/src/connection_health.rs` | ⏳ | 原生协议覆盖不全；SQLite 按策略跳过 |
 | 原生协议 TLS | `src-tauri/src/native_mq.rs` 等 | 🚧 | Kafka/MQTT 已接真实 TLS 构造，其余四协议明确拒绝（未实现） |
 | 驱动管理：ODBC / 真实 Java sidecar（JDBC） | `src-tauri/src/driver_manager.rs`、`src-tauri/src/jdbc_db.rs` | ⏳ | JAR 不作为原生 DLL 加载；远端 H2 与其他 JDBC 厂商未认证 |
@@ -356,6 +372,7 @@ NavKit 是 **Tauri 2 + Rust + 原生 TypeScript** 的桌面数据库客户端，
 | MySQL 协议族 | TiDB、OceanBase、PolarDB、TDSQL、Doris / StarRocks |
 | PostgreSQL 协议族 | openGauss、KingbaseES、HighGo |
 | 原生 HTTP 接口 | ClickHouse |
+| 查询平台 Session 接口 | Archery（v1.11.3 传统契约，LDAP 经平台认证；有限 SELECT、手写分页及已识别实例查询窗口分页，现场验收 ⏳） |
 | 系统 ODBC 驱动 | 达梦 DM、Hive；表级导出分派已覆盖全部 34 个 ODBC 目录类型，需用户安装兼容驱动，不等于厂商实库认证 |
 | JDBC / H2 | Java 11+ sidecar，严格匹配原包与厂商类 |
 
@@ -378,6 +395,7 @@ NavKit 是 **Tauri 2 + Rust + 原生 TypeScript** 的桌面数据库客户端，
 
 | ID | 任务 | 已落地 | 待办 |
 |---|---|---|---|
+| PL-29 / STORY-ARCHERY-001 / CR-ARCHERY-001 | Archery 只读查询连接与 SQL 分页 | [Session/SQL门禁](<../../src-tauri/src/archery.rs>)、[原范围分页](<../../src-tauri/src/archery_pagination.rs>)、[配置与登录表单](<../../src/dialogs/ConnectionDialog.ts>)、[查询翻页/缓存/工具守卫](<../../src/core/App.ts>)；AC-01～06 与 AC-PAGE-01～06 的验证见 §三 | ARCHERY-ACCEPT-001：真实部署版本、LDAP、TLS、目录/查询权限、脱敏及分页现场验收 ⏳；11月30日便携 exe 不含12月1日分页修复，本次未重建，无发布/迁移 |
 | BUG-UPD-BUSY-001 | 标题栏更新/重启遮罩、loading 与防重复点击 | [徽标状态](<../../src/ui/UpdateBadge.ts>)、[加载样式](<../../src/styles/update-badge.css>)、[定向回归](<../../tools/tests/update-badge.test.mjs>)、[实际 Chrome 验证](<../../tools/tests/update-badge-browser.mjs>)；更新相关 48/48、隔离浏览器四组与前端构建/离线库检查通过 | 用户桌面视觉与真实更新现场验收 ⏳；未重建 exe/发布，无数据库迁移 |
 | BUG-UI-POLISH-001 / BUG-STRUCT-SYNC-MYSQL-001 | 查询结果页脚（含每页条数下拉与分隔线）、表设计默认值下拉、备份成功卡、MySQL 结构同步身份查询 | [结果页脚](<../../src/core/App.ts>)、[页脚样式](<../../src/styles/base.css>)、[单页状态上限](<../../src/core/queryResultPages.ts>)、[默认值单元格](<../../src/ui/TableDesigner.ts>)、[可搜索输入](<../../src/ui/SearchableInput.ts>)、[备份成功卡](<../../src/dialogs/BackupDialog.ts>)、[身份查询转义](<../../src-tauri/src/structure_server_metadata.rs>)；前端定向 231/231、两个真实 Chrome 布局脚本、Rust 结构同步契约 6/0/2 ignored 与离线库检查通过 | 用户桌面/原 MySQL 连接现场验收 ⏳；未重建 exe/发布，无数据库迁移 |
 | STORY-ER-LOAD-001 / BUG-ER-LOAD-001 | 关系图右侧完整设计读取慢 | [摘要/基线状态](<../../src/ui/ErTableEditor.ts>)、[有界调度](<../../src/core/erDesignReadQueue.ts>)、[原生目录与预算](<../../src-tauri/src/table_workflows_native.rs>)；TiDB 首次少 4 条 SQL，前端 140/140、Rust 66/0/4 ignored、构建与离线检查通过 | 原 TiDB/其它厂商及桌面现场验收 ⏳；scoped_db 初始化/SQLite 目录读取不含本次原生预算；未重建 exe/发布 |
@@ -423,7 +441,7 @@ NavKit 是 **Tauri 2 + Rust + 原生 TypeScript** 的桌面数据库客户端，
 
 1. **平台**：只在 Windows 11 x64 验证过；无 macOS / Linux 结论。
 2. **交付形态**：本轮 Windows 绿色版单 exe 与 NSIS 均已构建；NSIS 尚未实际安装 / 卸载验收，签名、SmartScreen 与跨版本更新演练未验证。
-3. **只读保护**：非 SQLite 的任意只读 SQL 采用保守拒绝策略。
+3. **只读保护**：非 SQLite 的任意只读 SQL 采用保守拒绝策略；Archery 使用独立有限 SELECT 白名单与服务端权限，不能外推为全部 HTTP/厂商可执行任意 SQL。
 4. **取消与超时**：Java 侧无独立控制线程；PG/MySQL 有定向控制但失联与 quiescence 未完成。
 5. **未知写**：默认不删除、不降级、不重放未知写操作；丢回执时冻结同一 execution ID。
 6. **实库覆盖**：MySQL 8.0 / PostgreSQL 16 / SQLite 有真实服务器结论；其余厂商无。
@@ -446,12 +464,16 @@ NavKit 是 **Tauri 2 + Rust + 原生 TypeScript** 的桌面数据库客户端，
 
 19. **结构同步 P1–P3 边界**：仅同方言原生 SQLite/MySQL 8/PostgreSQL。SQLite 入站/self 外键、STRICT/WITHOUT ROWID/自增/生成列等重建拒绝；删列触及现有依赖则不自动 CASCADE。PG 仅认证无损扩大类型；MySQL 保留原表备份、需要明确的完整目录/事务/MDL 证据权限，隐式 DDL 不等于事务回滚。MySQL/PG 本轮没有实际服务器 URL，实库测试为 ignored，不能称生产服务器验证。数据 `delete_missing` 不在本结构迭代内，仍拒绝未审核删除。
 
+20. **Archery 现场验收**：ARCHERY-ACCEPT-001（负责人 lead，⏳）：当前只核对 v1.11.3 传统契约并用本地模拟测试，实际部署版本、LDAP、TLS证书、目录/查询权限与脱敏策略未验收。新版 REST、自定义认证/cookie、SSO/二次认证、表结构与表数据浏览、写入/事务/导入/文件导出均不支持；SQL 分页不是全厂商支持，未知实例类型回退单次有限查询；无自动 COUNT/Keyset、一致性快照或服务器取消/重连重放。授权隔离环境就绪后按 §三步骤验收，不在对话收集明文密码。入口：[适配器](<../../src-tauri/src/archery.rs>)、[测试](<../../src-tauri/src/archery_tests.rs>)。
+
 ## 七、文档来源合并记录
 
 本文档合并了以下过程文档与直接结果。已完成过程原件按生命周期删除；明确功能缺口的当前轮次另留 active，并在已知限制中记录：
 
 | 原件 | 合并内容 |
 |---|---|
+| active/PL-29-archery-query.md | 2026-11-30 合并用户只查询/LDAP授权、STORY-ARCHERY-001/AC-01～06、v1.11.3契约、Session/有限SQL/工具与导出边界、模拟/前端/构建结果、使用说明与 ARCHERY-ACCEPT-001 到 §三/§四/§五/§六；开发完成、现场待验，过程原件删除 |
+| active/PL-29-archery-pagination.md | 2026-12-01 合并 CR-ARCHERY-001 / BUG-ARCHERY-PAGE-001、AC-PAGE-01～06、原始LIMIT/OFFSET范围、精确实例类型探测、短页与淘汰缓存历史、零重放、分页/表单/并行Rust回归和构建结果到 §三/§四/§五/§六，并同步现行UI与未重建exe边界；开发完成、现场验收 ⏳，过程原件删除 |
 | active/BUG-UPD-BUSY-001-update-badge.md | 2026-11-19 合并已确认按钮范围、AC-01～04、集中忙碌状态/重启回执保护、48 项回归和实际 Chrome 四组结果至 §三/§五；用户桌面待验，过程原件删除 |
 | active/STORY-ER-LOAD-001.md | 2026-11-19 合并用户授权范围、AC-01～06、通用摘要/排队/刷新安全、TiDB SQL 精简、原生预算/公开租约等待、主代理 140 项前端与 66 项 Rust 集成结果、4 项实库 ignored 和源码交付边界至 §三/§四/§五；开发完成、现场待验，过程原件删除 |
 | active/BUG-COLUMN-LIST-001.md | 2026-11-18 合并范围、首行控件对齐/整行 hover/相邻分割线方案、AC-BUG-COLUMN-LIST-001-01/02/03/04、实际 Chrome 四组/定向 93 项与构建结果至 §三/§五；用户视觉待验，过程原件删除 |

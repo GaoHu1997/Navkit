@@ -255,6 +255,25 @@ test('未选择禁用行操作，工具栏按类别控制向导与只读能力',
   assert(helpers.objectTools('view', { name: 'v', type: 'view' }, cfg({ read_only: true })).find(t => t.id === 'object-delete').disabled);
   assert(!helpers.objectTools('query', { name: 'q', type: 'query', favorite: favorite('q', 'one') }, cfg({ read_only: true })).find(t => t.id === 'object-delete').disabled);
 });
+test('Archery 对象操作只读且不开放分页浏览和文件导出，查询对象仍可打开', async () => {
+  const archery = cfg({ kind: 'archery', read_only: true });
+  const tools = helpers.objectTools('table', { name: 'items', type: 'table' }, archery);
+  for (const id of ['object-new', 'object-open', 'object-design', 'object-delete', 'object-import', 'object-export']) {
+    assert.equal(tools.find(item => item.id === id)?.disabled, true, id);
+  }
+  assert.equal(helpers.objectTools('query', { name: 'saved', type: 'query' }, archery).find(item => item.id === 'object-open').disabled, false);
+  const h = harness(); h.app.connections[0] = archery;
+  const count = h.app.tabs.length;
+  await h.app.openTableTab('own', 'one', 'items', 'table');
+  assert.equal(h.app.tabs.length, count);
+  h.app.importExportTarget = () => ({ connId: 'own', schema: 'one', table: 'items' });
+  h.app.cmdExport(false); h.app.cmdImport(false);
+  assert(h.notices.some(([, text]) => text.includes('不支持分页表浏览')));
+  assert(h.notices.some(([, text]) => text.includes('不支持文件导出')));
+  assert(h.notices.some(([, text]) => text.includes('不支持导入')));
+  assert.equal(h.dialogs.length, 0); assert.equal(h.calls.length, 0);
+});
+
 test('方言模板确实创建指定对象，标识符转义且不预先删除', () => {
   for (const kind of ['sqlite', 'mysql', 'postgresql']) {
     const types = kind === 'sqlite' ? ['table', 'view'] : ['table', 'view', 'function', 'procedure'];

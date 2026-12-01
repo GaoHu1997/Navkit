@@ -2588,6 +2588,10 @@ export class App {
   ): Promise<void> {
     const cfg = this.connections.find((c) => c.id === connId);
     if (!cfg) return;
+    if (cfg.kind === "archery") {
+      this.toast("info", "Archery 本期仅支持查询窗口；请选择数据库后新建查询，不支持分页表浏览");
+      return;
+    }
     // SQLite 平铺树节点（无 /db/ 段）schema 为空：归一为 main，使手动事务绑定、
     // 受控执行命名空间与网格操作使用一致的命名空间（MySQL/PG 空 schema 仍要求显式选择）。
     const effectiveSchema = schema || (cfg.kind === "sqlite" ? "main" : "");
@@ -5387,6 +5391,7 @@ export class App {
       this.toast("error", "请先选择要导入的连接、数据库或表");
       return;
     }
+    if (cfg.kind === "archery") { this.toast("info", "Archery 连接仅支持查询，不支持导入"); return; }
     const schema = ref.schema;
     const table = ref.table;
     openImportWizard(cfg, schema, table, (n) => {
@@ -5412,6 +5417,7 @@ export class App {
       this.toast("error", "请先打开一个连接");
       return;
     }
+    if (cfg.kind === "archery") { this.toast("info", "Archery 连接本期不支持文件导出；请在 Archery 平台按其导出权限处理"); return; }
     const view = tab ? this.views.get(tab.id) : undefined;
     // 查询页：导出当前结果集
     if (!fromTree && view instanceof QueryTabView && tab?.kind === "query") {
@@ -9232,7 +9238,7 @@ class QueryTabView extends TabView {
   private completionRequest = 0;
   private disposed = false;
   /** 服务器分页浏览：记录本次查询原始 SQL；非空表示结果由服务器分页产生，翻页需重查。 */
-  private serverPage: { sql: string; limit: number; connectionId: string; namespace: string } | null = null;
+  private serverPage: { sql: string; limit: number; connectionId: string; namespace: string; offsets: number[]; endOffset: number | null } | null = null;
   /** 规划阶段没有发送 SQL；停止只撤销本地意图，禁止迟到规划继续发送。 */
   private queryPlanning: { cancelled: boolean } | null = null;
   /**
@@ -9802,7 +9808,9 @@ class QueryTabView extends TabView {
     const affected = receipts.reduce((sum, item) => sum + item.affected, 0);
     const affectedKnown = receipts.every(item => Number.isSafeInteger(item.affected) && item.affected >= 0)
       && Number.isSafeInteger(affected);
-    const rows = set ? this.serverPage
+    const rows = set ? this.executionCapabilities?.protocol === "archery-session"
+      ? this.serverPage ? `本页 ${page?.total ?? set.total} 行（平台限制，总数未知）` : `本次返回 ${page?.total ?? set.total} 行（受平台限制，非全量）`
+      : this.serverPage
       ? this.serverPageTotal !== null ? `共 ${this.serverPageTotal} 行` : this.serverPageTotalCounting ? `本页 ${page?.total ?? set.total} 行（总数统计中…）` : `本页 ${page?.total ?? set.total} 行（总行数未知）`
       : `共 ${page?.total ?? set.total} 行`
       : receipts.length ? affectedKnown ? `影响 ${affected} 行` : "影响行数未知" : "";
@@ -9946,6 +9954,8 @@ class QueryTabView extends TabView {
     if (this.disposed || snapshot.result !== this.tab.results || snapshot.connectionId !== this.tab.connectionId || snapshot.namespace !== this.tab.schema)
       throw new Error("查询结果已经替换或页面已关闭，请重新打开导出；不会重新执行 SQL。");
     if (this.resultBusy()) throw new Error("查询执行、缓存读取或导出进行中，请等待完成");
+    if (this.app.connectionById(snapshot.connectionId)?.kind === "archery")
+      throw new Error("Archery 连接本期不支持文件导出；请在 Archery 平台按其导出权限处理");
     const set = snapshot.result?.sets[snapshot.index];
     if (!set?.columns.length) throw new Error("当前没有可导出的结果集");
     this.exporting = true; this.syncManualTransactionControls(); this.renderResultPager(); this.app.notifyToolbar?.();
@@ -10033,7 +10043,8 @@ class QueryTabView extends TabView {
     const size = sp.limit || limit;
     let nextOffset: number;
     if (action === "first") nextOffset = 0;
-    else if (action === "previous") nextOffset = Math.max(0, curOffset - size);
+    else if (action === "previous") nextOffset = this.executionCapabilities?.protocol === "archery-session"
+      ? sp.offsets[Math.max(0, sp.offsets.indexOf(curOffset) - 1)] ?? 0 : Math.max(0, curOffset - size);
     else if (action === "next") nextOffset = curOffset + (page?.rows.length ?? size);
     else if (action === "last") {
       // 精确总数返回后末页可跳；仍未知时明确说明，不猜页。
@@ -10050,6 +10061,7 @@ class QueryTabView extends TabView {
   private async executeServerPage(offset: number, forward = false): Promise<void> {
     const sp = this.serverPage, connId = this.tab.connectionId, namespace = this.tab.schema;
     if (!sp || !connId || this.resultBusy() || this.disposed) return;
+    if (this.executionCapabilities?.protocol === "archery-session" && sp.endOffset !== null && offset >= sp.endOffset) return;
     if (this.executionNeedsReview || this.tab.datasourceStale) {
       this.app.toast("error", "上一执行结果未知或连接已改变，禁止重试；请核对数据库状态并重新选择连接。"); return;
     }
@@ -10074,12 +10086,17 @@ class QueryTabView extends TabView {
       const anchor = forward && !this.serverPageAnchorDisabled ? this.serverPageAnchor : null;
       let plan = anchor !== null
         ? await api.planQueryKeysetPage(connId, sp.sql, anchor, sp.limit, namespace)
-        : await api.planQueryPagination(connId, sp.sql, sp.limit, offset);
+        : await api.planQueryPagination(connId, sp.sql, sp.limit, offset, namespace);
       if (!current()) return;
       if (plan.mode === "unsupported" && anchor !== null) {
         this.serverPageAnchorDisabled = true;
-        plan = await api.planQueryPagination(connId, sp.sql, sp.limit, offset);
+        plan = await api.planQueryPagination(connId, sp.sql, sp.limit, offset, namespace);
         if (!current()) return;
+      }
+      if (plan.mode === "page" && "empty" in plan && plan.empty) {
+        sp.endOffset = offset;
+        this.lastMessages = [{ text: "已到原查询 LIMIT 范围末尾，没有发送新的 SQL。", error: false }];
+        return;
       }
       if (plan.mode !== "page" || !plan.sql) throw new Error(`该查询不支持服务器分页：${plan.reason ?? "无有效分页 SQL"}；请重新执行`);
       if (this.app.manualTransactionFor?.(connId) || this.app.manualTransactionIsBusy?.(connId)) throw new Error("规划期间事务已改变，没有发送 SQL");
@@ -10098,6 +10115,11 @@ class QueryTabView extends TabView {
       const res = await this.materializeServerPage(outcome.result, { connectionId: connId, ownerId, namespace }, current);
       this.releaseQueryEvidence({ execution_id: outcome.execution_id, connection_id: connId, owner_id: ownerId, namespace, result_index: 0 });
       if (!current()) return;
+      if (this.executionCapabilities?.protocol === "archery-session" && forward && !res.sets[0]?.rows.length) {
+        sp.endOffset = offset;
+        this.lastMessages = [{ text: "本次分页查询未返回更多行；保留当前页。", error: false }];
+        return;
+      }
       this.rememberServerPage(offset, res); this.showServerPage(res, offset, false); this.renderResults();
     } catch (error) {
       if (current()) {
@@ -10169,14 +10191,23 @@ class QueryTabView extends TabView {
     const lastKey = columnIndex >= 0 && lastRow ? lastRow[columnIndex] ?? null : null;
     this.serverPageAnchor = this.serverPageAnchorDisabled ? null : lastKey;
     const rowsHere = res.sets[0]?.rows.length ?? 0;
-    const pageNo = sp ? Math.floor(offset / sp.limit) + 1 : 1;
+    if (sp) {
+      const at = sp.offsets.indexOf(offset);
+      if (at < 0) sp.offsets.push(offset);
+      else if (this.executionCapabilities?.protocol === "archery-session" && !fromCache && at + 1 < sp.offsets.length && sp.offsets[at + 1] !== offset + rowsHere) {
+        // 缓存淘汰后的重查可能被平台压成更短页；后续旧起点已不再连续。
+        for (const staleOffset of sp.offsets.splice(at + 1)) this.serverPageCache.delete(staleOffset);
+        sp.endOffset = null;
+      }
+    }
+    const pageNo = sp ? this.executionCapabilities?.protocol === "archery-session" ? sp.offsets.indexOf(offset) + 1 : Math.floor(offset / sp.limit) + 1 : 1;
     // 简短页脚消息；详细说明常驻横幅已按需求删除，只保留缓存命中提示。
     this.lastMessages = [{
       text: `第 ${pageNo} 页，本页 ${rowsHere} 行${fromCache ? "（已看页缓存，未访问数据库）" : ""}。`,
       error: false,
     }];
     // 首次进入服务器分页且尚未有精确总数时后台统计；命中缓存不重复发起。
-    if (this.serverPageTotal === null && !this.serverPageTotalCounting) void this.countServerPageTotal();
+    if (this.executionCapabilities?.protocol !== "archery-session" && this.serverPageTotal === null && !this.serverPageTotalCounting) void this.countServerPageTotal();
   }
 
   /** 新查询/清理时作废总数：版本号递增让在途回执全部失效。 */
@@ -10193,7 +10224,7 @@ class QueryTabView extends TabView {
    */
   private async countServerPageTotal(): Promise<void> {
     const sp = this.serverPage, connId = this.tab.connectionId, namespace = this.tab.schema;
-    if (!sp || sp.connectionId !== connId || sp.namespace !== namespace || this.disposed
+    if (this.executionCapabilities?.protocol === "archery-session" || !sp || sp.connectionId !== connId || sp.namespace !== namespace || this.disposed
       || this.serverPageTotalCounting || this.serverPageTotal !== null) return;
     const version = ++this.serverPageTotalVersion;
     const current = () => !this.disposed && version === this.serverPageTotalVersion
@@ -10239,9 +10270,11 @@ class QueryTabView extends TabView {
       const size = this.serverPage.limit;
       const off = page?.offset ?? 0;
       const busy = this.resultBusy();
-      const pageNo = Math.floor(off / size) + 1;
+      const archery = this.executionCapabilities?.protocol === "archery-session";
+      const pageNo = archery ? Math.max(1, this.serverPage.offsets.indexOf(off) + 1) : Math.floor(off / size) + 1;
       const hasPrev = off > 0;
-      const hasNext = (page?.rows.length ?? 0) >= size;
+      // 平台可能把每次行数压低，短页不能证明已到查询尾部；偏移按实际返回行数推进。
+      const hasNext = archery ? (page?.rows.length ?? 0) > 0 && (this.serverPage.endOffset === null || off + (page?.rows.length ?? 0) < this.serverPage.endOffset) : (page?.rows.length ?? 0) >= size;
       // 精确总数返回后按它计算总页数/末页；未返回前保持不可跳页，不猜数。
       const pageCount = this.serverPageCount();
       const totalKnown = pageCount !== null;
@@ -10257,8 +10290,8 @@ class QueryTabView extends TabView {
       this.pageCountEl.title = this.serverPageTotalError || "";
       this.pageNumberInput.setAttribute("aria-description", totalKnown
         ? `共 ${pageCount} 页；输入页码后按 Enter 或移开焦点跳转`
-        : "服务器分页总数统计中，返回后可跳页");
-      const rowsText = this.serverPageTotal !== null ? `共 ${this.serverPageTotal} 行`
+        : archery ? "Archery 总页数未知；请使用上一页和下一页" : "服务器分页总数统计中，返回后可跳页");
+      const rowsText = archery ? `本页 ${page?.total ?? 0} 行（平台限制，总数未知）` : this.serverPageTotal !== null ? `共 ${this.serverPageTotal} 行`
         : this.serverPageTotalCounting ? `本页 ${page?.total ?? 0} 行（总数统计中…）` : `本页 ${page?.total ?? 0} 行（总行数未知）`;
       this.footerStatusEl.textContent = this.footerStatsText(info.elapsed, rowsText, info.progress);
       this.pageButtons.forEach((button, index) => {
@@ -10514,14 +10547,20 @@ class QueryTabView extends TabView {
     try {
       this.executionCapabilities = await api.executionCapabilities(connId);
       if (!current()) return;
-      const serverPageSize = this.resultPages.limit;
+      let serverPageSize = this.resultPages.limit;
       let execSql = sql, serverPaged = false, fallbackReason = "";
       if (transaction?.active) {
         fallbackReason = "活跃手动事务不使用服务器分页，本次按原 SQL 执行";
       } else {
-        const plan = await api.planQueryPagination(connId, sql, serverPageSize, 0);
+        const plan = await api.planQueryPagination(connId, sql, serverPageSize, 0, namespace);
         if (!current()) return;
-        if (plan.mode === "page" && plan.sql) { execSql = plan.sql; serverPaged = true; }
+        if (plan.mode === "page" && plan.sql) {
+          execSql = plan.sql; serverPaged = true;
+          if (plan.limit != null) {
+            if (!Number.isSafeInteger(plan.limit) || plan.limit < 1 || plan.limit > serverPageSize) throw new Error("分页大小回执无效，没有发送 SQL");
+            serverPageSize = plan.limit;
+          }
+        }
         else if (plan.mode === "unsupported") fallbackReason = `不支持服务器分页，按原 SQL 执行：${plan.reason ?? "未提供原因"}`;
         else throw new Error("分页规划没有有效回执，没有发送 SQL");
       }
@@ -10547,12 +10586,12 @@ class QueryTabView extends TabView {
         : outcome.result;
       if (!current()) return;
       this.serverPageCache.clear();
-      this.serverPage = serverPaged ? { sql, limit: serverPageSize, connectionId: connId, namespace } : null;
+      this.serverPage = serverPaged ? { sql, limit: serverPageSize, connectionId: connId, namespace, offsets: [0], endOffset: null } : null;
       this.serverPageAnchor = null; this.serverPageAnchorDisabled = false;
       this.serverPageKeysetColumn = null;
       if (serverPaged) {
         try {
-          const keyset = await api.planQueryKeyset(connId, sql, namespace);
+          const keyset = this.executionCapabilities.protocol === "archery-session" ? { supported: false, column: undefined } : await api.planQueryKeyset(connId, sql, namespace);
           if (!current()) return;
           this.serverPageKeysetColumn = keyset.supported ? (keyset.column ?? null) : null;
         } catch { if (!current()) return; this.serverPageKeysetColumn = null; }
