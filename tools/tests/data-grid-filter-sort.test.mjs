@@ -107,7 +107,8 @@ test('filter/sort toolbar entries do not depend on row count or pending state', 
   for (const id of ['filter', 'sort']) {
     const entry = source.match(new RegExp('\\{ id: "' + id + '", label:[^}]+\\}'))?.[0];
     assert.ok(entry, `missing ${id} toolbar entry`);
-    assert.ok(!entry.includes('disabled:'), `${id} must remain available for zero-result recovery`);
+    // 允许按连接类型禁用（Archery 只读表浏览不支持筛选/排序），但不得依赖行数或待处理状态，也不得无条件禁用
+    assert.ok(!/disabled:\s*(true|!?hasRows|rowCount|pending|!?this\.hasPending)/.test(entry), `${id} must not depend on row count or pending state`);
   }
 });
 

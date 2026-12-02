@@ -29,7 +29,6 @@ import { objectTools, objectGrid, objectLabel, objectProtocol, objectCapability,
 import { formatSql } from "./sqlFormat";
 import { openObjectAction } from "../dialogs/ObjectActionDialog";
 import { openArcheryMetadataDialog } from "../dialogs/ArcheryMetadataDialog";
-import { archeryTableQuery } from "./archery-connection";
 import { openObjectMutationDialog } from "../dialogs/ObjectMutationDialog";
 import { openHistoryLogDialog } from "../dialogs/HistoryLogDialog";
 import { openServerMonitorDialog } from "../dialogs/ServerMonitorDialog";
@@ -2297,18 +2296,20 @@ export class App {
       default: {
         const view = this.views.get(tab.id);
         const hasRows = view instanceof DataTabView && view.rowCount > 0;
+        const archery = this.connectionById(tab.connectionId)?.kind === "archery";
         // 表数据页不设事务入口：表格改动由底部「提交改动」（对勾）直接提交到数据库。
         const tools: TabToolItem[] = [
           { id: "text", label: this.textFormatLabel(), icon: this.textFormatIcon(), active: view instanceof DataTabView && view.previewPinned, split: true },
-          { id: "filter", label: "筛选", icon: "data_filter" },
-          { id: "sort", label: "排序", icon: "tab_sort" },
-          { id: "import", label: "导入", icon: "data_transfer_ent_preview_image" },
-          { id: "export", label: "导出", icon: "data_sync_ent_preview_image", disabled: !hasRows },
+          { id: "filter", label: "筛选", icon: "data_filter", disabled: archery, disabledReason: archery ? "Archery 表数据浏览暂不支持筛选；请在查询窗口使用 WHERE" : undefined },
+          { id: "sort", label: "排序", icon: "tab_sort", disabled: archery, disabledReason: archery ? "Archery 表数据浏览暂不支持排序；请在查询窗口使用 ORDER BY" : undefined },
+          { id: "import", label: "导入", icon: "data_transfer_ent_preview_image", disabled: archery, disabledReason: archery ? "Archery 连接不支持导入" : undefined },
+          { id: "export", label: "导出", icon: "data_sync_ent_preview_image", disabled: archery || !hasRows, disabledReason: archery ? "Archery 连接不支持文件导出" : undefined },
           {
             id: "data-generation",
             label: "数据生成",
             icon: "data_generation_ent_preview_image",
-            disabled: this.connectionById(tab.connectionId)?.read_only ?? false,
+            disabled: archery || (this.connectionById(tab.connectionId)?.read_only ?? false),
+            disabledReason: archery ? "Archery 连接只读，不支持数据生成" : undefined,
           },
           // 最右侧字段选择按钮控制内嵌侧栏；空结果仍可选择字段。
           {
@@ -2553,20 +2554,35 @@ export class App {
           ddl: "",
           schema: null as import("./types").TableSchema | null,
         };
-        try {
-          entry.status = await api.tableStatus(tab.connectionId, tab.schema, tab.object);
-        } catch (e) {
-          entry.status.push(["读取表信息失败", String(e)]);
-        }
-        try {
-          entry.ddl = await api.getTableDdl(tab.connectionId, tab.schema, tab.object);
-        } catch (e) {
-          entry.ddl = `-- 获取定义失败：${String(e)}`;
-        }
-        try {
-          entry.schema = await api.getTableSchema(tab.connectionId, tab.schema, tab.object, false);
-        } catch {
-          /* 结构获取失败留空 */
+        if (this.connectionById(tab.connectionId)?.kind === "archery") {
+          try {
+            const snapshot = await api.getArcheryTableMetadata(tab.connectionId, tab.schema, tab.object);
+            entry.ddl = snapshot.ddl;
+            entry.status = [["读取方式", "Archery 平台查询（只读）"], ["表数据", "双击表可分页浏览并统计总数"]];
+            entry.schema = {
+              table: `${tab.schema}.${tab.object}`, database: tab.schema,
+              columns: snapshot.columns, indexes: [], foreign_keys: [],
+              comment: null, engine: null, collation: null, row_count: null,
+            };
+          } catch (e) {
+            entry.status = [["读取表信息失败", String(e)]];
+          }
+        } else {
+          try {
+            entry.status = await api.tableStatus(tab.connectionId, tab.schema, tab.object);
+          } catch (e) {
+            entry.status.push(["读取表信息失败", String(e)]);
+          }
+          try {
+            entry.ddl = await api.getTableDdl(tab.connectionId, tab.schema, tab.object);
+          } catch (e) {
+            entry.ddl = `-- 获取定义失败：${String(e)}`;
+          }
+          try {
+            entry.schema = await api.getTableSchema(tab.connectionId, tab.schema, tab.object, false);
+          } catch {
+            /* 结构获取失败留空 */
+          }
         }
         this.tableMetaCache.set(key, entry);
         const view = this.views?.get(tab.id);
@@ -2590,27 +2606,8 @@ export class App {
   ): Promise<void> {
     const cfg = this.connections.find((c) => c.id === connId);
     if (!cfg) return;
-    if (cfg.kind === "archery") {
-      if (type !== "table") { this.toast("info", "Archery 数据打开首期支持 SQL Server 表"); return; }
-      const existing = this.tabs.find(tab => tab.kind === "query" && tab.objectType === "table" && tab.object === table && tab.connectionId === connId && tab.schema === schema);
-      if (existing) { this.activeTabId = existing.id; this.renderTabs(); return; }
-      this.archeryTableOpening ??= new Set<string>();
-      const key = JSON.stringify([connId, schema, table]);
-      if (this.archeryTableOpening.has(key)) return;
-      this.archeryTableOpening.add(key);
-      try {
-        await this.ensureConnection(connId);
-        const metadata = await api.getArcheryTableMetadata(connId, schema, table);
-        if (this.connections.find(connection => connection.id === connId) !== cfg) return;
-        if (metadata.database !== schema) throw new Error("返回的数据库与打开目标不一致");
-        const sql = archeryTableQuery(metadata);
-        const tab = await this.openQueryTab(connId, sql, schema, false);
-        tab.title = table; tab.object = table; tab.objectType = "table";
-        this.renderTabs();
-        const view = this.views.get(tab.id);
-        if (view instanceof QueryTabView) await view.execute(sql, false);
-      } catch (error) { this.toast("error", `打开 Archery 表查询失败：${String(error)}`); }
-      finally { this.archeryTableOpening.delete(key); }
+    if (cfg.kind === "archery" && type !== "table") {
+      this.toast("info", "Archery 表数据浏览仅支持表；视图请在查询窗口读取");
       return;
     }
     // SQLite 平铺树节点（无 /db/ 段）schema 为空：归一为 main，使手动事务绑定、
@@ -2657,7 +2654,6 @@ export class App {
     await this.pushRecent(connId, cfg.name, table, "table");
   }
 
-  private archeryTableOpening = new Set<string>();
 
   /** 打开一个存储过程 / 函数 / 触发器标签页（读取定义填入编辑器）。 */
   async openRoutineTab(
@@ -7270,6 +7266,11 @@ class DataTabView extends TabView {
     return "";
   }
 
+  /** Archery 表数据浏览：只读分页+总数，不支持按列筛选/排序。 */
+  private archeryBrowse(): boolean {
+    return this.app.connectionById?.(this.tab.connectionId)?.kind === "archery";
+  }
+
   /** 网格当前显示的行（原行 + 追加行，含未提交修改与事务内已应用更改）。 */
   private get displayRows(): (string | null)[][] {
     const page = this.tab.page;
@@ -7918,6 +7919,7 @@ class DataTabView extends TabView {
 
   /** 打开筛选只显示草稿；仅用户点击加号才新增条件。 */
   focusFilter(): void {
+    if (this.archeryBrowse()) { this.app.toast("info", "Archery 表数据浏览暂不支持筛选；请在查询窗口使用 WHERE"); return; }
     this.barMode = this.barMode === "filter" ? null : "filter";
     this.renderBar();
     if (this.barMode === "filter") {
@@ -7929,6 +7931,7 @@ class DataTabView extends TabView {
 
   /** 工具栏「排序」：切换排序面板（与筛选面板不同：排序列 + 升/降 + 应用）。 */
   focusSort(): void {
+    if (this.archeryBrowse()) { this.app.toast("info", "Archery 表数据浏览暂不支持排序；请在查询窗口使用 ORDER BY"); return; }
     this.barMode = this.barMode === "sort" ? null : "sort";
     this.renderBar();
     if (this.barMode === "sort") {
@@ -7939,6 +7942,7 @@ class DataTabView extends TabView {
 
   /** 表头右键排序：与排序面板共用 sortRows，立即应用并同步面板显示。 */
   applyHeaderSort(column: string, mode: "asc" | "desc" | "remove"): void {
+    if (this.archeryBrowse()) { this.app.toast("info", "Archery 表数据浏览暂不支持排序；请在查询窗口使用 ORDER BY"); return; }
     if (!this.allColumns().includes(column) || !this.allowQueryChange()) return;
     if (this.hasPending()) {
       this.app.toast("info", "存在未提交的修改，请先提交或回滚");
@@ -7960,6 +7964,7 @@ class DataTabView extends TabView {
   /** 应用筛选：一行一括号组（行内多条自动括起），行间按行连接方式并列，
    *  直接对应 a=1 AND (b=2 OR c=3) AND d=4；空串是有效值，不悄悄丢弃条件。 */
   private applyFilters(): void {
+    if (this.archeryBrowse()) { this.app.toast("info", "Archery 表数据浏览暂不支持筛选；请在查询窗口使用 WHERE"); return; }
     if (!this.allowQueryChange()) return;
     if (this.hasPending()) {
       this.app.toast("info", "存在未提交的修改，请先提交或回滚");
@@ -7986,6 +7991,7 @@ class DataTabView extends TabView {
 
   /** 多字段排序数组顺序即优先级；删除全部后应用清除排序。 */
   private applySort(): void {
+    if (this.archeryBrowse()) { this.app.toast("info", "Archery 表数据浏览暂不支持排序；请在查询窗口使用 ORDER BY"); return; }
     if (!this.allowQueryChange()) return;
     if (this.hasPending()) {
       this.app.toast("info", "存在未提交的修改，请先提交或回滚");

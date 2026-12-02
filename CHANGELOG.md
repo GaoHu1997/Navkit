@@ -8,6 +8,29 @@
 
 ---
 
+## [1.0.8] — 2026-12-02
+
+`1.0.7` 之后的补丁版本：Archery **双击表直接打开只读表数据页**（不再跳到查询页），打开后**后台统计精确总行数**。
+完整能力边界见 [`docs/completed/PRODUCT-STATE.md`](<docs/completed/PRODUCT-STATE.md>) §三 Archery 段落。
+
+### 新增与改进
+
+- **双击表打开只读表数据页（CR-ARCHERY-005 / BUG-ARCHERY-BROWSE-001 / PL-34）**：双击 Archery 表或对象菜单
+  「打开表」进入普通只读表数据页；按实例方言生成分页 SQL（SQL Server `OFFSET/FETCH`，
+  MySQL/PostgreSQL/ClickHouse `LIMIT/OFFSET`），按真实字段投影读取，受平台权限、审计与脱敏约束。
+- **精确总行数**：首屏显示当页数据后后台发送一次精确 `COUNT` 补全总行数与总页数；统计失败明确提示，
+  不伪造总数、不自动反复重试；复用同一 Session 与权限/脱敏路径。
+- **只读边界**：筛选/排序入口禁用并提示在查询窗口使用 `WHERE` / `ORDER BY`；编辑、写入、事务、导入、
+  表级与整库导出继续拒绝；查询页结果 CSV/JSON 导出不受影响。
+
+### 边界
+
+- 真实 Archery/SQL Server 部署版本、LDAP、TLS、表浏览与 `COUNT` 授权、脱敏仍需授权环境现场验收（ARCHERY-ACCEPT-001）。
+- 精确总数依赖平台允许 `COUNT`，平台拒绝时明确提示；表数据页只读，不含筛选/排序/写入。
+- 无数据库迁移、无新增依赖。
+
+---
+
 ## [1.0.7] — 2026-12-01
 
 `1.0.6` 之后的补丁版本：Archery 查询改为**服务器按页取数**（含 `max` 模式），SQL Server 表可直接打开查询，

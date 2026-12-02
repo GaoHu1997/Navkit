@@ -842,7 +842,7 @@ async fn archery_session_csrf_catalog_columns_rows_and_null_are_preserved() {
 }
 
 #[tokio::test]
-async fn archery_writes_mutations_browse_and_export_send_zero_requests() {
+async fn archery_writes_mutations_and_export_send_zero_requests() {
     let server = Server::start(login()).await;
     let adapter = Archery::connect(&server.request()).await.unwrap();
     *adapter.instance_kind.lock().await = Some("mysql".into());
@@ -861,7 +861,6 @@ async fn archery_writes_mutations_browse_and_export_send_zero_requests() {
             .code,
         "ARCHERY_SCHEMA_UNSUPPORTED"
     );
-    assert!(adapter.rows("db", "users", 0, 5).await.is_err());
     assert_eq!(
         adapter
             .export_page("db", "users", None, 0)
@@ -1199,7 +1198,7 @@ fn archery_storage_forces_read_only_on_save_and_tampered_load() {
     let caps = crate::execution::capabilities(None, &config.kind, false, false);
     assert!(caps.read_only);
     assert_eq!(caps.manual_transaction.level, "unsupported");
-    assert_eq!(caps.safe_browse.level, "unsupported");
+    assert_eq!(caps.safe_browse.level, "limited");
     // 仅清理本测试在系统临时目录创建的唯一目录。
     assert!(root.parent() == Some(std::env::temp_dir().as_path()));
     assert!(root
@@ -2027,4 +2026,113 @@ async fn archery_completion_rejects_denied_truncated_and_duplicate_metadata_with
         assert!(!error.to_string().contains("secret-LDAP"));
         server.assert_count(4).await;
     }
+}
+
+#[test]
+fn archery_table_browse_sql_quotes_identifiers_and_dialects() {
+    assert_eq!(
+        browse_sql("mssql", "items", 2, 3).unwrap(),
+        "SELECT * FROM [items] ORDER BY (SELECT NULL) OFFSET 2 ROWS FETCH NEXT 3 ROWS ONLY"
+    );
+    assert_eq!(
+        browse_sql("mssql", "it]ems", 0, 0).unwrap(),
+        "SELECT TOP 0 * FROM [it]]ems]"
+    );
+    assert_eq!(
+        browse_sql("mysql", "items", 2, 3).unwrap(),
+        "SELECT * FROM `items` LIMIT 3 OFFSET 2"
+    );
+    assert_eq!(
+        browse_sql("pgsql", "items", 2, 3).unwrap(),
+        "SELECT * FROM \"items\" LIMIT 3 OFFSET 2"
+    );
+    assert_eq!(
+        count_sql("mssql", "items").unwrap(),
+        "SELECT COUNT_BIG(*) AS c FROM [items]"
+    );
+    assert_eq!(
+        count_sql("mysql", "items").unwrap(),
+        "SELECT COUNT(*) AS c FROM `items`"
+    );
+    assert!(browse_sql("mssql", "bad\nname", 0, 1).is_err());
+}
+
+#[tokio::test]
+async fn archery_table_browse_rows_and_exact_count_follow_mssql_dialect() {
+    let mut replies = login();
+    replies.push(reply(
+        "GET /prefix/group/user_all_instances/?",
+        json!({"status":0,"data":[{"instance_name":"approved-instance","db_type":"mssql"}]}),
+    ));
+    let mut page = reply(
+        "POST /prefix/query/ ",
+        json!({"status":0,"data":{"column_list":["ID","Name"],"rows":[[1,"a"],[2,"b"]]}}),
+    );
+    page.contains = vec!["db_name=salesdb", "limit_num=3"];
+    replies.push(page);
+    let server = Server::start(replies).await;
+    let adapter = Archery::connect(&server.request()).await.unwrap();
+    let rows = adapter.rows("SalesDb", "items", 2, 3).await.unwrap();
+    assert_eq!(rows.columns, vec!["ID".to_string(), "Name".to_string()]);
+    assert_eq!(rows.rows.len(), 2);
+    server.assert_count(4).await;
+
+    let mut replies = login();
+    replies.push(reply(
+        "GET /prefix/group/user_all_instances/?",
+        json!({"status":0,"data":[{"instance_name":"approved-instance","db_type":"mssql"}]}),
+    ));
+    let mut count = reply(
+        "POST /prefix/query/ ",
+        json!({"status":0,"data":{"column_list":["c"],"rows":[["42"]]}}),
+    );
+    count.contains = vec!["limit_num=1"];
+    replies.push(count);
+    let server = Server::start(replies).await;
+    let adapter = Archery::connect(&server.request()).await.unwrap();
+    assert_eq!(adapter.count("SalesDb", "items").await.unwrap(), Some(42));
+    server.assert_count(4).await;
+}
+
+#[tokio::test]
+async fn archery_table_browse_rows_and_count_follow_limit_dialect() {
+    let mut replies = login();
+    replies.push(reply(
+        "GET /prefix/group/user_all_instances/?",
+        json!({"status":0,"data":[{"instance_name":"approved-instance","db_type":"mysql"}]}),
+    ));
+    let mut page = reply(
+        "POST /prefix/query/ ",
+        json!({"status":0,"data":{"column_list":["id"],"rows":[["1"]]}}),
+    );
+    page.contains = vec!["limit_num=3"];
+    replies.push(page);
+    let server = Server::start(replies).await;
+    let adapter = Archery::connect(&server.request()).await.unwrap();
+    assert_eq!(
+        adapter
+            .rows("salesdb", "items", 2, 3)
+            .await
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    server.assert_count(4).await;
+
+    let mut replies = login();
+    replies.push(reply(
+        "GET /prefix/group/user_all_instances/?",
+        json!({"status":0,"data":[{"instance_name":"approved-instance","db_type":"mysql"}]}),
+    ));
+    let mut count = reply(
+        "POST /prefix/query/ ",
+        json!({"status":0,"data":{"column_list":["c"],"rows":[["7"]]}}),
+    );
+    count.contains = vec!["limit_num=1"];
+    replies.push(count);
+    let server = Server::start(replies).await;
+    let adapter = Archery::connect(&server.request()).await.unwrap();
+    assert_eq!(adapter.count("salesdb", "items").await.unwrap(), Some(7));
+    server.assert_count(4).await;
 }

@@ -263,17 +263,18 @@ test('Archery 表进入查询数据入口，目录失败不查询且导入导出
     assert.equal(tools.find(item => item.id === id)?.disabled, true, id);
   }
   assert.equal(tools.find(item => item.id === 'object-open').disabled, false);
-  assert.equal(tools.find(item => item.id === 'object-open').label, '查询数据');
+  assert.equal(tools.find(item => item.id === 'object-open').label, '浏览数据');
   assert.equal(tools.find(item => item.id === 'object-design').disabled, false);
   assert.equal(tools.find(item => item.id === 'object-design').label, '查看结构');
   assert.equal(helpers.objectTools('query', { name: 'saved', type: 'query' }, archery).find(item => item.id === 'object-open').disabled, false);
   const h = harness(); h.app.connections[0] = archery;
   const count = h.app.tabs.length;
   await h.app.openTableTab('own', 'one', 'items', 'table');
-  assert.equal(h.app.tabs.length, count);
+  assert.equal(h.app.tabs.length, count + 1);
+  assert.equal(h.app.tabs.at(-1).kind, 'table');
+  assert.equal(h.app.tabs.at(-1).object, 'items');
   h.app.importExportTarget = () => ({ connId: 'own', schema: 'one', table: 'items' });
   h.app.cmdExport(false); h.app.cmdImport(false);
-  assert(h.notices.some(([, text]) => text.includes('打开 Archery 表查询失败')));
   assert(h.notices.some(([, text]) => text.includes('不支持表级或整库导出')));
   assert(h.notices.some(([, text]) => text.includes('不支持导入')));
   assert.equal(h.dialogs.length, 0); assert.equal(h.calls.filter(call => call[0] === 'executeSql').length, 0);
@@ -287,46 +288,30 @@ test('Archery 查看结构进入独立只读窗口，保留连接数据库与带
   assert.deepEqual(h.calls, [['archeryMetadata', 'own', 'SalesDb', '[Sales].[Order.Items]']]);
 });
 
-test('Archery 打开表创建查询页并执行生成的SQL，重复打开不重查', async () => {
-  const h = harness({ getArcheryTableMetadata: async (...args) => {
-    h.calls.push(['metadata', ...args]);
-    return { database: 'SalesDb', schema: 'Sales', table: 'Order.Items', columns: [{ name: 'ID', primary_key: true }, { name: 'name', primary_key: false }] };
-  } });
+test('Archery 双击表打开表数据页，重复打开复用同一页且不执行查询', async () => {
+  const h = harness();
   h.app.connections[0] = cfg({ kind: 'archery', read_only: true });
-  h.app.renderTabs = () => {
-    const tab = h.app.tabs.find(tab => tab.id === h.app.activeTabId);
-    if (tab?.kind === 'query' && !h.app.views.has(tab.id)) {
-      const view = Object.create(h.env.classes.QueryTabView.prototype);
-      view.execute = async (sql, selected) => h.calls.push(['execute-query', sql, selected, tab.schema]);
-      view.destroy = () => {};
-      h.app.views.set(tab.id, view);
-    }
-  };
-  await h.app.openTableTab('own', 'SalesDb', '[Sales].[Order.Items]', 'table');
+  const before = h.app.tabs.length;
+  await h.app.openTableTab('own', 'SalesDb', 'items', 'table');
   const tab = h.app.tabs.at(-1);
-  assert.equal(tab.kind, 'query'); assert.equal(tab.objectType, 'table'); assert.equal(tab.schema, 'SalesDb');
-  assert.equal(tab.sql, 'SELECT [ID], [name] FROM [Sales].[Order.Items] ORDER BY [ID];');
-  assert.deepEqual(h.calls.filter(call => call[0] === 'execute-query'), [['execute-query', tab.sql, false, 'SalesDb']]);
-  await h.app.openTableTab('own', 'SalesDb', '[Sales].[Order.Items]', 'table');
-  assert.equal(h.calls.filter(call => call[0] === 'execute-query').length, 1);
+  assert.equal(tab.kind, 'table');
+  assert.equal(tab.schema, 'SalesDb');
+  assert.equal(tab.object, 'items');
+  assert.equal(tab.sql, '');
+  assert.equal(h.calls.filter(call => call[0] === 'executeSql').length, 0);
+  await h.app.openTableTab('own', 'SalesDb', 'items', 'table');
+  assert.equal(h.app.tabs.length, before + 1);
 });
 
-test('Archery 目录拒绝、重复点击和连接变化不会发送数据SQL', async () => {
-  const pending = deferred();
-  const h = harness({ getArcheryTableMetadata: async () => pending.promise });
+test('Archery 打开表不读取结构也不发送数据 SQL', async () => {
+  const h = harness();
   h.app.connections[0] = cfg({ kind: 'archery', read_only: true });
-  const opening = h.app.openTableTab('own', 'SalesDb', '[Sales].[Items]', 'table');
-  await flush();
-  await h.app.openTableTab('own', 'SalesDb', '[Sales].[Items]', 'table');
-  h.app.connections[0] = cfg({ kind: 'archery', read_only: true, name: '变更后的连接' });
-  pending.resolve({ database: 'SalesDb', schema: 'Sales', table: 'Items', columns: [{ name: 'ID', primary_key: true }] });
-  await opening;
-  assert.equal(h.app.tabs.length, 1);
-  const denied = harness({ getArcheryTableMetadata: async () => { throw new Error('权限拒绝'); } });
-  denied.app.connections[0] = cfg({ kind: 'archery', read_only: true });
-  await denied.app.openTableTab('own', 'SalesDb', '[Sales].[Items]', 'table');
-  assert.equal(denied.app.tabs.length, 1);
-  assert.match(denied.notices[0][1], /权限拒绝/);
+  const before = h.app.tabs.length;
+  await h.app.openTableTab('own', 'SalesDb', 'items', 'table');
+  assert.equal(h.app.tabs.length, before + 1);
+  assert.equal(h.calls.filter(call => call[0] === 'archeryMetadata').length, 0);
+  assert.equal(h.calls.filter(call => call[0] === 'getArcheryTableMetadata').length, 0);
+  assert.equal(h.calls.filter(call => call[0] === 'executeSql').length, 0);
 });
 
 test('方言模板确实创建指定对象，标识符转义且不预先删除', () => {

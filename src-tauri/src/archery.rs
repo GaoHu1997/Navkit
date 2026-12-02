@@ -1058,11 +1058,50 @@ impl HttpAdapter for Archery {
         Ok(None)
     }
 
-    async fn rows(&self, _: &str, _: &str, _: u64, _: u64) -> Result<HttpRows> {
-        Err(failure(
-            "ARCHERY_UNSUPPORTED",
-            "Archery 不支持分页表浏览；请通过查询窗口执行受权限限制的 SELECT 及查询分页",
-        ))
+    async fn rows(
+        &self,
+        container: &str,
+        object: &str,
+        offset: u64,
+        limit: u64,
+    ) -> Result<HttpRows> {
+        let database = if container.is_empty() {
+            self.default_database.as_str()
+        } else {
+            container
+        };
+        let kind = self.browse_kind(database, object).await?;
+        let budget = self.limit.map_or(limit, |cap| limit.min(cap));
+        let sql = browse_sql(&kind, object, offset, budget)?;
+        let limit_num = if self.limit.is_none() {
+            "0".to_string()
+        } else {
+            budget.to_string()
+        };
+        self.query_rows(database, &sql, &limit_num, Some(budget))
+            .await
+    }
+
+    async fn count(&self, container: &str, object: &str) -> Result<Option<u64>> {
+        let database = if container.is_empty() {
+            self.default_database.as_str()
+        } else {
+            container
+        };
+        let kind = self.browse_kind(database, object).await?;
+        let sql = count_sql(&kind, object)?;
+        let r = self.query_rows(database, &sql, "1", Some(1)).await?;
+        let value = r
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|cell| cell.as_deref())
+            .ok_or_else(|| failure("ARCHERY_RESPONSE", "Archery 计数响应为空"))?;
+        let total = value
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| failure("ARCHERY_RESPONSE", "Archery 计数响应不是非负整数"))?;
+        Ok(Some(total))
     }
 
     async fn export_page(
@@ -1146,6 +1185,22 @@ impl HttpAdapter for Archery {
 }
 
 impl Archery {
+    /// 表数据浏览所需方言：优先实例目录类型；拿不到时用 SQL Server 目录证明 mssql。
+    async fn browse_kind(&self, database: &str, table: &str) -> Result<String> {
+        let kind = self.instance_type().await?;
+        if !kind.is_empty() {
+            return Ok(kind);
+        }
+        if self.metadata(database, table).await.is_ok() {
+            *self.instance_kind.lock().await = Some("mssql".into());
+            return Ok("mssql".into());
+        }
+        Err(failure(
+            "ARCHERY_BROWSE_DIALECT",
+            "无法确认 Archery 实例类型（需要平台实例目录权限或 SQL Server 目录）；未发送表数据查询",
+        ))
+    }
+
     async fn query_rows(
         &self,
         database: &str,
@@ -1265,6 +1320,40 @@ fn query_download_permission(page: &str) -> Result<()> {
             "平台没有返回可验证的查询结果下载权限；没有导出",
         )),
     }
+}
+
+/// 表数据浏览的标识符引用：仅平台目录返回的表名，按实例方言引用。
+fn browse_identifier(kind: &str, name: &str) -> Result<String> {
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(failure(
+            "ARCHERY_BROWSE_IDENT",
+            "表名无效；未发送表数据查询",
+        ));
+    }
+    Ok(match kind {
+        "mssql" => format!("[{}]", name.replace(']', "]]")),
+        "mysql" | "mariadb" => format!("`{}`", name.replace('`', "``")),
+        _ => format!("\"{}\"", name.replace('"', "\"\"")),
+    })
+}
+
+fn browse_sql(kind: &str, table: &str, offset: u64, limit: u64) -> Result<String> {
+    let table = browse_identifier(kind, table)?;
+    Ok(match kind {
+        "mssql" if limit == 0 => format!("SELECT TOP 0 * FROM {table}"),
+        "mssql" => format!(
+            "SELECT * FROM {table} ORDER BY (SELECT NULL) OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
+        ),
+        _ => format!("SELECT * FROM {table} LIMIT {limit} OFFSET {offset}"),
+    })
+}
+
+fn count_sql(kind: &str, table: &str) -> Result<String> {
+    let table = browse_identifier(kind, table)?;
+    Ok(match kind {
+        "mssql" => format!("SELECT COUNT_BIG(*) AS c FROM {table}"),
+        _ => format!("SELECT COUNT(*) AS c FROM {table}"),
+    })
 }
 
 #[cfg(test)]

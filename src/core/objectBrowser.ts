@@ -73,7 +73,7 @@ export function objectTools(category: ObjectType, selected: BrowserObject | null
   }
   const tools = [make("object-new", `新建${objectLabel(category === "folder" ? "table" : category)}`, "new_table", objectCapability(cfg, category === "folder" ? "table" : category, "create"))];
   if (category === "function") tools.push(make("object-new-procedure", "新建存储过程", "new_table", objectCapability(cfg, "procedure", "create")));
-  tools.push(make("object-open", cfg?.kind === "archery" && type === "table" ? "查询数据" : type === "function" || type === "procedure" ? "打开定义" : `打开${label}`, "open_table", selection || (cfg?.kind === "archery" && !["query", "table"].includes(type) ? "Archery 数据打开首期支持 SQL Server 表" : ["function", "procedure"].includes(type) ? objectCapability(cfg, type, "design") : null)));
+  tools.push(make("object-open", cfg?.kind === "archery" && type === "table" ? "浏览数据" : type === "function" || type === "procedure" ? "打开定义" : `打开${label}`, "open_table", selection || (cfg?.kind === "archery" && !["query", "table"].includes(type) ? "Archery 表数据浏览仅支持表" : ["function", "procedure"].includes(type) ? objectCapability(cfg, type, "design") : null)));
   if (category === "query") {
     tools.push(make("object-rename", "重命名", "design_table", selection));
   } else tools.push(make("object-design", cfg?.kind === "archery" && type === "table" ? "查看结构" : `设计${label}`, "design_table", selection || objectCapability(cfg, type, "design")));

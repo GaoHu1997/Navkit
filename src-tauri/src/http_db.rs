@@ -221,6 +221,10 @@ pub trait HttpAdapter: Send + Sync {
     async fn table_columns(&self, _container: &str, _object: &str) -> Result<Option<Vec<HttpColumn>>> {
         Ok(None)
     }
+    /// 可选：精确行数。None 表示适配器不能安全计数，调用方不得伪造精确总数。
+    async fn count(&self, _container: &str, _object: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
 }
 
 /// 连接上下文：HTTP 客户端 + 认证 + 基地址。
@@ -3191,6 +3195,11 @@ impl HttpDb {
     /// 查询标签页执行。
     pub async fn run(&self, container: &str, object: &str, sql: &str) -> Result<HttpRows> {
         self.adapter.run(container, object, sql).await
+    }
+
+    /// 适配器精确行数；None 表示不支持，调用方不得当精确总数。
+    pub async fn count(&self, container: &str, object: &str) -> Result<Option<u64>> {
+        self.adapter.count(container, object).await
     }
 
     /// 批量 SQL 能力通过门面转发，不暴露内部适配器。

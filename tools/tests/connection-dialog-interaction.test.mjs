@@ -290,7 +290,8 @@ test('invalid Archery fields block both test/save and expose status-linked focus
   const help = await page.getByRole('tabpanel').filter({ visible: true }).innerText();
   assert.match(help, /max.*平台授权上限.*每次只取当前页/);
   assert.match(help, /SQL Server.*TOP.*表结构只读查看/);
-  assert.match(help, /可写表数据浏览、写入、事务、表级及整库导出不支持/);
+  assert.match(help, /双击表可直接只读分页浏览并后台统计总数/);
+  assert.match(help, /表数据编辑、写入、事务、表级及整库导出不支持/);
   assert.match(help, /查询页结果可按下载权限导出 CSV\/JSON/);
 }));
 

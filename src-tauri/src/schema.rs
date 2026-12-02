@@ -2133,8 +2133,8 @@ async fn http_table_schema(
 
 /// HTTP 类数据源：分页浏览。
 async fn http_page_table(h: &crate::http_db::HttpDb, req: &PageRequest) -> Result<PageResult> {
-    // HTTP adapters do not expose exact counts. Probe one extra row even for legacy
-    // callers rather than representing the old offset + n + 1 heuristic as exact.
+    // 支持精确计数的适配器在 include_total 时执行 COUNT；其余保持“多取一行探测”的下界语义。
+    let counted = if req.include_total { h.count(&req.schema, &req.table).await? } else { None };
     let mut probe_req = req.clone();
     probe_req.include_total = false;
     let mut r = h.rows(&req.schema, &req.table, req.offset, pagination::fetch_limit(&probe_req)).await?;
@@ -2143,7 +2143,7 @@ async fn http_page_table(h: &crate::http_db::HttpDb, req: &PageRequest) -> Resul
             r.columns = metadata.into_iter().map(|column| column.name).collect();
         }
     }
-    let (total, total_exact, has_more) = pagination::finish(&probe_req, &mut r.rows, None);
+    let (total, total_exact, has_more) = pagination::finish(&probe_req, &mut r.rows, counted);
     let columns: Vec<ResultColumn> = r
         .columns
         .into_iter()
